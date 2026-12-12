@@ -15,7 +15,7 @@ youtube_url = st.text_input("유튜브 링크를 붙여넣으세요 (일반 영�
 
 mode = st.radio(
     "원하는 기능을 선택하세요:",
-    ["1. 일반 유튜브 바로 재생 (독립 미니창)", "2. 초록 배경(크로마키) 캐릭터 누끼 따서 띄우기"]
+    ["1. 일반 유튜브 순수 PIP (항상 위 고정 · UI 숨김)", "2. 초록 배경(크로마키) 캐릭터 누끼 PIP"]
 )
 
 def get_video_id(url):
@@ -30,40 +30,58 @@ if youtube_url:
         st.error("올바른 유튜브 링크를 입력해주세요.")
     
     elif "1." in mode:
-        st.info("💡 아래 버튼을 누르면 유튜브 플레이어만 분리된 **독립 미니 팝업 창**이 뜹니다. (팝업 차단이 뜨면 주소창 오른쪽에서 허용해 주세요)")
-        
-        col1, col2 = st.columns(2)
-        with col1:
-            pip_width = st.slider("↔️ 창 가로 크기 (px)", min_value=200, max_value=800, value=360, step=20)
-        with col2:
-            pip_height = st.slider("↕️ 창 세로 크기 (px)", min_value=200, max_value=800, value=480, step=20)
+        if st.button("🚀 일반 영상 PIP 준비하기"):
+            with st.spinner("유튜브 UI 없는 순수 영상 스트림을 불러오는 중입니다..."):
+                for f in glob.glob("clean_video.*"):
+                    if os.path.exists(f):
+                        os.remove(f)
 
-        normal_pip_html = f"""
-        <div style="text-align:center; background:#222; padding:15px; border-radius:10px;">
-            <iframe width="100%" height="320" 
-                src="https://www.youtube.com/embed/{video_id}?autoplay=1&loop=1&playlist={video_id}&playsinline=1" 
-                frameborder="0" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen>
-            </iframe>
-            <br>
-            <button id="popupPipBtn" style="margin-top:12px; padding:12px 24px; font-size:16px; font-weight:bold; cursor:pointer; background:#ff4b4b; color:white; border:none; border-radius:8px;">
-                🪟 독립 미니 창으로 분리하기
-            </button>
-        </div>
-        <script>
-            document.getElementById('popupPipBtn').addEventListener('click', () => {{
-                const url = "https://www.youtube.com/embed/{video_id}?autoplay=1&loop=1&playlist={video_id}";
-                const popup = window.open(
-                    url,
-                    "ytMiniPlayer",
-                    "width={pip_width},height={pip_height},menubar=no,toolbar=no,location=no,status=no,resizable=yes"
-                );
-                if (!popup) {{
-                    alert("브라우저 주소창 오른쪽의 '팝업 차단됨' 아이콘을 눌러 허용해 주세요!");
-                }}
-            }});
-        </script>
-        """
-        components.html(normal_pip_html, height=420)
+                ydl_opts = {
+                    'format': 'best[ext=mp4][height<=720]/best[height<=720]/best',
+                    'outtmpl': 'clean_video.%(ext)s',
+                    'quiet': True
+                }
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    ydl.download([youtube_url])
+
+                downloaded = glob.glob("clean_video.*")
+                if not downloaded:
+                    st.error("영상을 불러오지 못했습니다. (클라우드 IP 제한일 수 있습니다)")
+                    st.stop()
+
+                with open(downloaded[0], "rb") as f:
+                    st.session_state["clean_b64"] = base64.b64encode(f.read()).decode()
+
+        if "clean_b64" in st.session_state:
+            st.success("준비 완료! 아래 버튼을 누르면 유튜브 UI 없이 영상만 화면 최상단에 고정됩니다.")
+            
+            clean_pip_html = """
+            <div style="text-align:center; background:#222; padding:15px; border-radius:10px;">
+                <video id="cleanVideo" src="data:video/mp4;base64,VIDEO_DATA" autoplay loop playsinline style="max-width:100%; max-height:320px; border-radius:8px; pointer-events:none;"></video>
+                <br>
+                <button id="cleanPipBtn" style="margin-top:12px; padding:12px 24px; font-size:16px; font-weight:bold; cursor:pointer; background:#ff4b4b; color:white; border:none; border-radius:8px;">
+                    📌 영상만 화면 최상단(PIP)에 고정하기
+                </button>
+            </div>
+            <script>
+                const v = document.getElementById('cleanVideo');
+                v.loop = true;
+                v.addEventListener('ended', () => {
+                    v.currentTime = 0;
+                    v.play();
+                });
+
+                document.getElementById('cleanPipBtn').addEventListener('click', async () => {
+                    try {
+                        await v.play();
+                        await v.requestPictureInPicture();
+                    } catch (err) {
+                        alert("PIP 실행 오류: " + err.message);
+                    }
+                });
+            </script>
+            """.replace("VIDEO_DATA", st.session_state["clean_b64"])
+            components.html(clean_pip_html, height=430)
 
     elif "2." in mode:
         if st.button("🚀 배경 제거(누끼) 시작하기"):
@@ -114,7 +132,7 @@ if youtube_url:
                 st.session_state["b64_video"] = base64.b64encode(f.read()).decode()
 
         if "b64_video" in st.session_state:
-            st.success("변환 완료! 아래 버튼을 누르면 화면 위 PIP 창으로 뜹니다.")
+            st.success("변환 완료! 아래 버튼을 누르면 화면 최상단 PIP 창으로 뜹니다.")
             
             scale_percent = st.slider("🔍 미리보기 크기 조절 (%)", min_value=50, max_value=200, value=100, step=10)
             scale_factor = scale_percent / 100.0
@@ -126,7 +144,7 @@ if youtube_url:
                 <video id="pipStreamVideo" autoplay muted playsinline style="display:none;"></video>
                 <br>
                 <button id="pipBtn" style="margin-top:10px; padding:12px 24px; font-size:16px; font-weight:bold; cursor:pointer; background:#ff4b4b; color:white; border:none; border-radius:8px;">
-                    🪟 화면 위 독립 PIP 창으로 띄우기
+                    📌 캐릭터 화면 최상단(PIP)에 고정하기
                 </button>
             </div>
             <script>
@@ -174,13 +192,12 @@ if youtube_url:
 
                 document.getElementById('pipBtn').addEventListener('click', async () => {
                     try {
-                        // 1순위: 캔버스 실시간 스트림을 표준 비디오 PIP로 전송 (샌드박스 제약 없음)
                         const stream = canvas.captureStream(30);
                         pipStreamVideo.srcObject = stream;
                         await pipStreamVideo.play();
                         await pipStreamVideo.requestPictureInPicture();
                     } catch (err) {
-                        alert("PIP 실행 오류: " + err.message + "\\n영상이 재생 중인지 확인 후 다시 눌러주세요.");
+                        alert("PIP 실행 오류: " + err.message);
                     }
                 });
             </script>
