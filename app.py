@@ -15,7 +15,7 @@ youtube_url = st.text_input("유튜브 링크를 붙여넣으세요 (일반 영�
 
 mode = st.radio(
     "원하는 기능을 선택하세요:",
-    ["1. 일반 유튜브 바로 재생 (원클릭 PIP)", "2. 초록 배경(크로마키) 캐릭터 누끼 따서 띄우기"]
+    ["1. 일반 유튜브 바로 재생 (독립 미니창)", "2. 초록 배경(크로마키) 캐릭터 누끼 따서 띄우기"]
 )
 
 def get_video_id(url):
@@ -30,47 +30,40 @@ if youtube_url:
         st.error("올바른 유튜브 링크를 입력해주세요.")
     
     elif "1." in mode:
-        st.info("💡 아래에서 PIP 창 크기를 조절한 뒤 빨간 버튼을 누르면 독립 PIP 창으로 뜹니다!")
+        st.info("💡 아래 버튼을 누르면 유튜브 플레이어만 분리된 **독립 미니 팝업 창**이 뜹니다. (팝업 차단이 뜨면 주소창 오른쪽에서 허용해 주세요)")
         
         col1, col2 = st.columns(2)
         with col1:
-            pip_width = st.slider("↔️ PIP 가로 크기 (px)", min_value=200, max_value=800, value=360, step=20)
+            pip_width = st.slider("↔️ 창 가로 크기 (px)", min_value=200, max_value=800, value=360, step=20)
         with col2:
-            pip_height = st.slider("↕️ PIP 세로 크기 (px)", min_value=200, max_value=800, value=480, step=20)
+            pip_height = st.slider("↕️ 창 세로 크기 (px)", min_value=200, max_value=800, value=480, step=20)
 
         normal_pip_html = f"""
         <div style="text-align:center; background:#222; padding:15px; border-radius:10px;">
-            <div id="ytContainer" style="width:100%; height:340px;">
-                <iframe id="ytFrame" width="100%" height="100%" 
-                    src="https://www.youtube.com/embed/{video_id}?autoplay=1&loop=1&playlist={video_id}&playsinline=1" 
-                    frameborder="0" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen>
-                </iframe>
-            </div>
-            <button id="normalPipBtn" style="margin-top:12px; padding:10px 20px; font-size:16px; cursor:pointer; background:#ff4b4b; color:white; border:none; border-radius:8px;">
-                🪟 유튜브 화면 위 PIP 창으로 띄우기
+            <iframe width="100%" height="320" 
+                src="https://www.youtube.com/embed/{video_id}?autoplay=1&loop=1&playlist={video_id}&playsinline=1" 
+                frameborder="0" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen>
+            </iframe>
+            <br>
+            <button id="popupPipBtn" style="margin-top:12px; padding:12px 24px; font-size:16px; font-weight:bold; cursor:pointer; background:#ff4b4b; color:white; border:none; border-radius:8px;">
+                🪟 독립 미니 창으로 분리하기
             </button>
         </div>
         <script>
-            document.getElementById('normalPipBtn').addEventListener('click', async () => {{
-                if ('documentPictureInPicture' in window) {{
-                    const container = document.getElementById('ytContainer');
-                    const pipWindow = await documentPictureInPicture.requestWindow({{
-                        width: {pip_width},
-                        height: {pip_height}
-                    }});
-                    pipWindow.document.body.style.margin = "0";
-                    pipWindow.document.body.style.background = "#000";
-                    pipWindow.document.body.style.overflow = "hidden";
-                    container.style.width = "100vw";
-                    container.style.height = "100vh";
-                    pipWindow.document.body.append(container);
-                }} else {{
-                    alert("크롬 또는 엣지 최신 브라우저에서 지원되는 기능입니다.");
+            document.getElementById('popupPipBtn').addEventListener('click', () => {{
+                const url = "https://www.youtube.com/embed/{video_id}?autoplay=1&loop=1&playlist={video_id}";
+                const popup = window.open(
+                    url,
+                    "ytMiniPlayer",
+                    "width={pip_width},height={pip_height},menubar=no,toolbar=no,location=no,status=no,resizable=yes"
+                );
+                if (!popup) {{
+                    alert("브라우저 주소창 오른쪽의 '팝업 차단됨' 아이콘을 눌러 허용해 주세요!");
                 }}
             }});
         </script>
         """
-        components.html(normal_pip_html, height=430)
+        components.html(normal_pip_html, height=420)
 
     elif "2." in mode:
         if st.button("🚀 배경 제거(누끼) 시작하기"):
@@ -121,17 +114,18 @@ if youtube_url:
                 st.session_state["b64_video"] = base64.b64encode(f.read()).decode()
 
         if "b64_video" in st.session_state:
-            st.success("변환 완료! 아래 슬라이더로 크기를 조절한 뒤 빨간 버튼을 누르세요.")
+            st.success("변환 완료! 아래 버튼을 누르면 화면 위 PIP 창으로 뜹니다.")
             
-            scale_percent = st.slider("🔍 캐릭터 PIP 크기 조절 (%)", min_value=50, max_value=200, value=100, step=10)
+            scale_percent = st.slider("🔍 미리보기 크기 조절 (%)", min_value=50, max_value=200, value=100, step=10)
             scale_factor = scale_percent / 100.0
 
             html_template = """
             <div style="text-align:center; background:#222; padding:15px; border-radius:10px;">
                 <video id="srcVideo" src="data:video/webm;base64,VIDEO_DATA" autoplay loop muted playsinline style="display:none;"></video>
                 <canvas id="charCanvas" width="320" height="240" style="background: transparent; max-width: 100%;"></canvas>
+                <video id="pipStreamVideo" autoplay muted playsinline style="display:none;"></video>
                 <br>
-                <button id="pipBtn" style="margin-top:10px; padding:10px 20px; font-size:16px; cursor:pointer; background:#ff4b4b; color:white; border:none; border-radius:8px;">
+                <button id="pipBtn" style="margin-top:10px; padding:12px 24px; font-size:16px; font-weight:bold; cursor:pointer; background:#ff4b4b; color:white; border:none; border-radius:8px;">
                     🪟 화면 위 독립 PIP 창으로 띄우기
                 </button>
             </div>
@@ -139,6 +133,7 @@ if youtube_url:
                 const video = document.getElementById('srcVideo');
                 const canvas = document.getElementById('charCanvas');
                 const ctx = canvas.getContext('2d', { willReadFrequently: true });
+                const pipStreamVideo = document.getElementById('pipStreamVideo');
                 const scale = SCALE_VALUE;
 
                 video.loop = true;
@@ -178,27 +173,14 @@ if youtube_url:
                 });
 
                 document.getElementById('pipBtn').addEventListener('click', async () => {
-                    if ('documentPictureInPicture' in window) {
-                        const targetWidth = Math.max(150, Math.round(canvas.width * scale));
-                        const targetHeight = Math.max(150, Math.round(canvas.height * scale));
-
-                        const pipWindow = await documentPictureInPicture.requestWindow({
-                            width: targetWidth,
-                            height: targetHeight
-                        });
-                        pipWindow.document.body.style.margin = "0";
-                        pipWindow.document.body.style.background = "transparent";
-                        pipWindow.document.body.style.overflow = "hidden";
-                        
-                        canvas.style.width = "100vw";
-                        canvas.style.height = "100vh";
-                        canvas.style.objectFit = "contain";
-
-                        pipWindow.document.body.append(video);
-                        pipWindow.document.body.append(canvas);
-                        video.play();
-                    } else {
-                        alert("크롬 또는 엣지 최신 브라우저에서 지원되는 기능입니다.");
+                    try {
+                        // 1순위: 캔버스 실시간 스트림을 표준 비디오 PIP로 전송 (샌드박스 제약 없음)
+                        const stream = canvas.captureStream(30);
+                        pipStreamVideo.srcObject = stream;
+                        await pipStreamVideo.play();
+                        await pipStreamVideo.requestPictureInPicture();
+                    } catch (err) {
+                        alert("PIP 실행 오류: " + err.message + "\\n영상이 재생 중인지 확인 후 다시 눌러주세요.");
                     }
                 });
             </script>
