@@ -15,7 +15,7 @@ youtube_url = st.text_input("유튜브 링크를 붙여넣으세요 (일반 영�
 
 mode = st.radio(
     "원하는 기능을 선택하세요:",
-    ["1. 일반 유튜브 바로 재생 (PIP 지원)", "2. 초록 배경(크로마키) 캐릭터 누끼 따서 띄우기"]
+    ["1. 일반 유튜브 바로 재생 (원클릭 PIP)", "2. 초록 배경(크로마키) 캐릭터 누끼 따서 띄우기"]
 )
 
 def get_video_id(url):
@@ -30,21 +30,57 @@ if youtube_url:
         st.error("올바른 유튜브 링크를 입력해주세요.")
     
     elif "1." in mode:
-        st.info("💡 영상 위에서 **마우스 우클릭을 두 번** 연속으로 누른 뒤 **[PIP 모드]**를 누르면 화면 위에 떠다닙니다!")
-        embed_html = f'<iframe width="100%" height="360" src="https://www.youtube.com/embed/{video_id}?autoplay=1&loop=1&playlist={video_id}" frameborder="0" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen></iframe>'
-        components.html(embed_html, height=380)
+        st.info("💡 아래에서 PIP 창 크기를 조절한 뒤 빨간 버튼을 누르면 독립 PIP 창으로 뜹니다!")
+        
+        col1, col2 = st.columns(2)
+        with col1:
+            pip_width = st.slider("↔️ PIP 가로 크기 (px)", min_value=200, max_value=800, value=360, step=20)
+        with col2:
+            pip_height = st.slider("↕️ PIP 세로 크기 (px)", min_value=200, max_value=800, value=480, step=20)
+
+        normal_pip_html = f"""
+        <div style="text-align:center; background:#222; padding:15px; border-radius:10px;">
+            <div id="ytContainer" style="width:100%; height:340px;">
+                <iframe id="ytFrame" width="100%" height="100%" 
+                    src="https://www.youtube.com/embed/{video_id}?autoplay=1&loop=1&playlist={video_id}&playsinline=1" 
+                    frameborder="0" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen>
+                </iframe>
+            </div>
+            <button id="normalPipBtn" style="margin-top:12px; padding:10px 20px; font-size:16px; cursor:pointer; background:#ff4b4b; color:white; border:none; border-radius:8px;">
+                🪟 유튜브 화면 위 PIP 창으로 띄우기
+            </button>
+        </div>
+        <script>
+            document.getElementById('normalPipBtn').addEventListener('click', async () => {{
+                if ('documentPictureInPicture' in window) {{
+                    const container = document.getElementById('ytContainer');
+                    const pipWindow = await documentPictureInPicture.requestWindow({{
+                        width: {pip_width},
+                        height: {pip_height}
+                    }});
+                    pipWindow.document.body.style.margin = "0";
+                    pipWindow.document.body.style.background = "#000";
+                    pipWindow.document.body.style.overflow = "hidden";
+                    container.style.width = "100vw";
+                    container.style.height = "100vh";
+                    pipWindow.document.body.append(container);
+                }} else {{
+                    alert("크롬 또는 엣지 최신 브라우저에서 지원되는 기능입니다.");
+                }}
+            }});
+        </script>
+        """
+        components.html(normal_pip_html, height=430)
 
     elif "2." in mode:
         if st.button("🚀 배경 제거(누끼) 시작하기"):
             with st.spinner("영상을 가져와서 배경을 지우는 중입니다... (10~30초 정도 걸립니다)"):
                 out_file = "character_transparent.webm"
                 
-                # 기존 임시 파일 정리 (확장자 상관없이 temp_video.* 모두 삭제)
                 for f in glob.glob("temp_video.*") + [out_file]:
                     if os.path.exists(f):
                         os.remove(f)
 
-                # 유튜브 숏츠/일반 영상 모두 호환되도록 영상 전용 포맷(bestvideo) 허용
                 ydl_opts = {
                     'format': 'bestvideo[height<=720]/best',
                     'outtmpl': 'temp_video.%(ext)s',
@@ -53,7 +89,6 @@ if youtube_url:
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     ydl.download([youtube_url])
 
-                # 다운로드된 실제 파일명 찾기 (mp4, webm 등)
                 downloaded_files = glob.glob("temp_video.*")
                 if not downloaded_files:
                     st.error("영상 다운로드에 실패했습니다.")
@@ -82,10 +117,14 @@ if youtube_url:
                 cap.release()
                 out.release()
 
-            st.success("변환 완료! 아래 빨간 버튼을 누르면 캐릭터 창이 따로 뜹니다.")
-            
             with open(out_file, "rb") as f:
-                b64_video = base64.b64encode(f.read()).decode()
+                st.session_state["b64_video"] = base64.b64encode(f.read()).decode()
+
+        if "b64_video" in st.session_state:
+            st.success("변환 완료! 아래 슬라이더로 크기를 조절한 뒤 빨간 버튼을 누르세요.")
+            
+            scale_percent = st.slider("🔍 캐릭터 PIP 크기 조절 (%)", min_value=50, max_value=200, value=100, step=10)
+            scale_factor = scale_percent / 100.0
 
             html_template = """
             <div style="text-align:center; background:#222; padding:15px; border-radius:10px;">
@@ -100,44 +139,69 @@ if youtube_url:
                 const video = document.getElementById('srcVideo');
                 const canvas = document.getElementById('charCanvas');
                 const ctx = canvas.getContext('2d', { willReadFrequently: true });
+                const scale = SCALE_VALUE;
 
-                video.addEventListener('play', () => {
-                    canvas.width = video.videoWidth || 320;
-                    canvas.height = video.videoHeight || 240;
-                    function draw() {
-                        if (!video.paused && !video.ended) {
-                            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-                            let frame = ctx.getImageData(0, 0, canvas.width, canvas.height);
-                            let l = frame.data.length / 4;
-                            for (let i = 0; i < l; i++) {
-                                let r = frame.data[i * 4 + 0];
-                                let g = frame.data[i * 4 + 1];
-                                let b = frame.data[i * 4 + 2];
-                                if (r < 15 && g < 15 && b < 15) {
-                                    frame.data[i * 4 + 3] = 0;
-                                }
-                            }
-                            ctx.putImageData(frame, 0, 0);
-                            requestAnimationFrame(draw);
+                video.loop = true;
+                video.addEventListener('ended', () => {
+                    video.currentTime = 0;
+                    video.play();
+                });
+
+                function draw() {
+                    if (video.readyState >= 2) {
+                        if (canvas.width !== video.videoWidth && video.videoWidth > 0) {
+                            canvas.width = video.videoWidth;
+                            canvas.height = video.videoHeight;
+                            canvas.style.width = Math.round(video.videoWidth * scale) + "px";
+                            canvas.style.height = Math.round(video.videoHeight * scale) + "px";
                         }
+                        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+                        let frame = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                        let l = frame.data.length / 4;
+                        for (let i = 0; i < l; i++) {
+                            let r = frame.data[i * 4 + 0];
+                            let g = frame.data[i * 4 + 1];
+                            let b = frame.data[i * 4 + 2];
+                            if (r < 15 && g < 15 && b < 15) {
+                                frame.data[i * 4 + 3] = 0;
+                            }
+                        }
+                        ctx.putImageData(frame, 0, 0);
                     }
-                    draw();
+                    requestAnimationFrame(draw);
+                }
+
+                video.play().then(() => {
+                    requestAnimationFrame(draw);
+                }).catch(() => {
+                    requestAnimationFrame(draw);
                 });
 
                 document.getElementById('pipBtn').addEventListener('click', async () => {
                     if ('documentPictureInPicture' in window) {
+                        const targetWidth = Math.max(150, Math.round(canvas.width * scale));
+                        const targetHeight = Math.max(150, Math.round(canvas.height * scale));
+
                         const pipWindow = await documentPictureInPicture.requestWindow({
-                            width: canvas.width,
-                            height: canvas.height
+                            width: targetWidth,
+                            height: targetHeight
                         });
                         pipWindow.document.body.style.margin = "0";
                         pipWindow.document.body.style.background = "transparent";
+                        pipWindow.document.body.style.overflow = "hidden";
+                        
+                        canvas.style.width = "100vw";
+                        canvas.style.height = "100vh";
+                        canvas.style.objectFit = "contain";
+
+                        pipWindow.document.body.append(video);
                         pipWindow.document.body.append(canvas);
+                        video.play();
                     } else {
                         alert("크롬 또는 엣지 최신 브라우저에서 지원되는 기능입니다.");
                     }
                 });
             </script>
             """
-            pip_html = html_template.replace("VIDEO_DATA", b64_video)
-            components.html(pip_html, height=450)
+            pip_html = html_template.replace("VIDEO_DATA", st.session_state["b64_video"]).replace("SCALE_VALUE", str(scale_factor))
+            components.html(pip_html, height=550)
