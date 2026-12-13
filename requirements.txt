@@ -1,4 +1,8 @@
-streamlit 
-yt-dlp 
-opencv-python-headless 
+streamlit
+yt-dlp
+opencv-python-headless
 numpy
+rembg
+onnxruntime
+Pillow
+requests
