@@ -6,40 +6,14 @@ import numpy as np
 import os
 import base64
 import glob
+import json
+import uuid
 
-st.set_page_config(page_title="PIP 캐릭터 뷰어", layout="centered")
-st.title("✨ 유튜브 & 캐릭터 PIP 플레이어")
+st.set_page_config(page_title="멀티 PIP 캐릭터 뷰어", layout="centered")
+st.title("✨ 멀티 이미지 & 영상 PIP 플레이어")
 
-source_type = st.radio(
-    "불러오기 방식 선택:",
-    ["📁 내 기기(크롬북/PC) 영상·이미지 파일 직접 올리기", "🔗 유튜브 링크로 불러오기"]
-)
-
-youtube_url = ""
-uploaded_file = None
-
-if "직접 올리기" in source_type:
-    uploaded_file = st.file_uploader(
-        "영상 또는 이미지 파일을 선택하세요 (mp4, webm, mov, png, jpg, gif, webp)",
-        type=["mp4", "webm", "mov", "png", "jpg", "jpeg", "gif", "webp"]
-    )
-else:
-    youtube_url = st.text_input("유튜브 링크를 붙여넣으세요 (일반 영상, 숏츠 모두 가능):", placeholder="https://www.youtube.com/shorts/...")
-
-mode = st.radio(
-    "원하는 기능을 선택하세요:",
-    ["1. 원본 그대로 순수 PIP (누끼 X · 사운드 조절)", "2. 초록 배경(크로마키) 캐릭터 누끼 PIP (누끼 O · 업그레이드)"]
-)
-
-# 전역 사운드 컨트롤 (영상일 때 작동)
-st.markdown("##### 🔊 사운드 설정 (영상 전용)")
-sc1, sc2 = st.columns([1, 2])
-with sc1:
-    is_muted = st.checkbox("🔇 전체 사운드 음소거", value=False)
-with sc2:
-    volume_percent = st.slider("볼륨 조절 (%)", min_value=0, max_value=100, value=80, step=5, disabled=is_muted)
-
-effective_volume = 0.0 if is_muted else (volume_percent / 100.0)
+if "media_items" not in st.session_state:
+    st.session_state["media_items"] = []
 
 IMAGE_EXTS = {"png", "jpg", "jpeg", "gif", "webp"}
 
@@ -53,7 +27,6 @@ def download_youtube(url, out_prefix):
         ['android', 'ios'],
         ['web_creator', 'web']
     ]
-    
     last_error = None
     for clients in client_orders:
         ydl_opts = {
@@ -79,414 +52,457 @@ def download_youtube(url, out_prefix):
         except Exception as e:
             last_error = e
             continue
+    raise Exception(f"유튜브 포맷 차단됨 ({last_error}). 파일 직접 업로드를 이용해 주세요.")
 
-    raise Exception(f"유튜브 서버에서 포맷을 차단했습니다 ({last_error}). 상단에서 '📁 내 기기 파일 직접 올리기'를 이용해 주세요.")
+def process_chroma_frame(frame, sensitivity, edge, feather, kernel):
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    lower_green = np.array([30, sensitivity, sensitivity])
+    upper_green = np.array([92, 255, 255])
+    mask = cv2.inRange(hsv, lower_green, upper_green)
 
-def get_input_media(prefix):
-    if "유튜브" in source_type:
-        if not youtube_url:
-            st.warning("유튜브 링크를 먼저 입력해주세요.")
-            return None, False
-        return download_youtube(youtube_url, prefix)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1)
+    if edge > 0:
+        iterations = max(1, edge // 20)
+        mask = cv2.dilate(mask, kernel, iterations=iterations)
+
+    if feather > 0:
+        ksize = feather * 2 + 1
+        alpha = cv2.GaussianBlur(255 - mask, (ksize, ksize), 0).astype(np.float32) / 255.0
     else:
-        if not uploaded_file:
-            st.warning("파일을 먼저 업로드해주세요.")
-            return None, False
-        ext = uploaded_file.name.split(".")[-1].lower()
-        temp_path = f"{prefix}.{ext}"
-        with open(temp_path, "wb") as f:
-            f.write(uploaded_file.read())
-        is_image = ext in IMAGE_EXTS
-        return temp_path, is_image
+        alpha = (255 - mask).astype(np.float32) / 255.0
 
-def render_zoom_controls(key_prefix):
-    st.markdown("##### 🔎 화면 일부 확대 및 위치 조절")
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        zoom = st.slider("확대 배율", min_value=1.0, max_value=3.0, value=1.0, step=0.1, key=f"{key_prefix}_zoom")
-    with c2:
-        pan_x = st.slider("가로 위치 (%)", min_value=-50, max_value=50, value=0, step=5, key=f"{key_prefix}_panx")
-    with c3:
-        pan_y = st.slider("세로 위치 (%)", min_value=-50, max_value=50, value=0, step=5, key=f"{key_prefix}_pany")
-    return zoom, pan_x, pan_y
+    b, g, r = cv2.split(frame)
+    if edge > 0:
+        max_rb = np.maximum(r, b)
+        green_excess = g.astype(np.int16) - max_rb.astype(np.int16)
+        spill_threshold = max(5, 65 - edge)
+        spill_mask = green_excess > spill_threshold
+        g[spill_mask] = max_rb[spill_mask]
+        frame = cv2.merge([b, g, r])
+
+    return (frame.astype(np.float32) * alpha[:, :, np.newaxis]).astype(np.uint8)
 
 # ==========================================
-# 1. 원본 그대로 순수 PIP (누끼 X)
+# 1. 미디어(이미지/영상) 목록에 추가하기
 # ==========================================
-if "1." in mode:
-    if st.button("🚀 PIP 화면 준비하기"):
-        with st.spinner("미디어를 불러오는 중입니다..."):
-            try:
-                raw_file, is_image = get_input_media("clean_media")
-                if raw_file:
-                    ext = raw_file.split(".")[-1].lower()
-                    with open(raw_file, "rb") as f:
-                        st.session_state["clean_b64"] = base64.b64encode(f.read()).decode()
-                    st.session_state["clean_is_image"] = is_image
-                    if is_image:
-                        mime_map = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp"}
-                        st.session_state["clean_mime"] = mime_map.get(ext, "image/png")
-                    else:
-                        st.session_state["clean_mime"] = "video/webm" if ext == "webm" else "video/mp4"
-            except Exception as e:
-                st.error(f"파일을 가져오지 못했습니다: {e}")
+with st.expander("➕ 새 이미지 또는 영상 추가하기 (여러 개 등록 가능)", expanded=True):
+    source_type = st.radio(
+        "불러오기 방식:",
+        ["📁 내 기기 파일 여러 개/하나씩 올리기", "🔗 유튜브 링크로 추가하기"],
+        horizontal=True
+    )
 
-    if "clean_b64" in st.session_state:
-        st.success("준비 완료! 확대 위치를 맞춘 뒤 아래 빨간 버튼을 누르세요.")
-        mime = st.session_state.get("clean_mime", "video/mp4")
-        is_image = st.session_state.get("clean_is_image", False)
-        zoom, pan_x, pan_y = render_zoom_controls("clean")
-        
-        media_tag = (
-            f'<img id="cleanImg" src="data:{mime};base64,{st.session_state["clean_b64"]}" style="display:none;" />'
-            if is_image else
-            f'<video id="cleanVideo" src="data:{mime};base64,{st.session_state["clean_b64"]}" autoplay loop playsinline style="display:none;"></video>'
+    uploaded_files = None
+    youtube_url = ""
+    if "파일" in source_type:
+        uploaded_files = st.file_uploader(
+            "이미지 또는 영상 선택 (Ctrl/Shift로 여러 개 동시 선택 가능)",
+            type=["mp4", "webm", "mov", "png", "jpg", "jpeg", "gif", "webp"],
+            accept_multiple_files=True
         )
+    else:
+        youtube_url = st.text_input("유튜브 링크 입력:", placeholder="https://www.youtube.com/shorts/...")
 
-        clean_pip_html = f"""
-        <div style="text-align:center; background:#222; padding:15px; border-radius:10px;">
-            {media_tag}
-            <canvas id="cleanCanvas" style="max-width:100%; max-height:320px; border-radius:8px; background:transparent;"></canvas>
-            <video id="cleanPipStream" autoplay muted playsinline style="display:none;"></video>
-            <br>
-            <button id="cleanPipBtn" style="margin-top:12px; padding:12px 24px; font-size:16px; font-weight:bold; cursor:pointer; background:#ff4b4b; color:white; border:none; border-radius:8px;">
-                📌 화면 최상단(PIP)에 고정하기
+    use_nutki = st.checkbox("🟢 초록 배경(크로마키) 누끼 따서 추가하기", value=False)
+    
+    chroma_sensitivity, edge_clean, feather_amount = 65, 25, 3
+    if use_nutki:
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            chroma_sensitivity = st.slider("초록 민감도", 25, 130, 65, 5)
+        with c2:
+            edge_clean = st.slider("초록 잔상 억제", 0, 60, 25, 5)
+        with c3:
+            feather_amount = st.slider("경계 페더링", 0, 10, 3, 1)
+
+    if st.button("📥 목록에 추가하기", type="primary"):
+        targets = []
+        if "파일" in source_type:
+            if not uploaded_files:
+                st.warning("파일을 먼저 선택해주세요.")
+            else:
+                for uf in uploaded_files:
+                    uid = str(uuid.uuid4())[:8]
+                    ext = uf.name.split(".")[-1].lower()
+                    path = f"in_{uid}.{ext}"
+                    with open(path, "wb") as f:
+                        f.write(uf.read())
+                    targets.append((uf.name, path, ext in IMAGE_EXTS, ext))
+        else:
+            if not youtube_url:
+                st.warning("유튜브 링크를 입력해주세요.")
+            else:
+                try:
+                    uid = str(uuid.uuid4())[:8]
+                    path, is_img = download_youtube(youtube_url, f"yt_{uid}")
+                    ext = path.split(".")[-1].lower()
+                    targets.append((f"유튜브_{uid}", path, is_img, ext))
+                except Exception as e:
+                    st.error(str(e))
+
+        if targets:
+            with st.spinner("미디어를 처리하여 목록에 추가하는 중입니다..."):
+                kernel = np.ones((3, 3), np.uint8)
+                for name, raw_path, is_img, ext in targets:
+                    uid = str(uuid.uuid4())[:8]
+                    idx = len(st.session_state["media_items"])
+                    # 여러 개 추가 시 겹치지 않게 초기 위치 분산
+                    default_x = min(75, 10 + (idx * 25) % 70)
+                    default_y = min(75, 10 + (idx // 3) * 30)
+
+                    if not use_nutki:
+                        with open(raw_path, "rb") as f:
+                            b64 = base64.b64encode(f.read()).decode()
+                        mime_map = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp"}
+                        mime = mime_map.get(ext, "image/png") if is_img else ("video/webm" if ext == "webm" else "video/mp4")
+                        st.session_state["media_items"].append({
+                            "id": uid,
+                            "name": name,
+                            "is_image": is_img,
+                            "nutki": False,
+                            "mime": mime,
+                            "b64": b64,
+                            "audio_b64": "",
+                            "audio_mime": "",
+                            "x": default_x,
+                            "y": default_y,
+                            "size": 45,
+                            "zoom": 1.0,
+                            "volume": 80,
+                            "muted": False
+                        })
+                    else:
+                        if is_img and ext != "gif":
+                            img = cv2.imread(raw_path)
+                            processed = process_chroma_frame(img, chroma_sensitivity, edge_clean, feather_amount, kernel)
+                            out_img = f"nutki_{uid}.png"
+                            cv2.imwrite(out_img, processed)
+                            with open(out_img, "rb") as f:
+                                b64 = base64.b64encode(f.read()).decode()
+                            st.session_state["media_items"].append({
+                                "id": uid,
+                                "name": f"[누끼] {name}",
+                                "is_image": True,
+                                "nutki": True,
+                                "mime": "image/png",
+                                "b64": b64,
+                                "audio_b64": "",
+                                "audio_mime": "",
+                                "x": default_x,
+                                "y": default_y,
+                                "size": 45,
+                                "zoom": 1.0,
+                                "volume": 80,
+                                "muted": False
+                            })
+                        else:
+                            out_vid = f"nutki_{uid}.webm"
+                            audio_b64, audio_mime = "", ""
+                            if not is_img:
+                                with open(raw_path, "rb") as rf:
+                                    audio_b64 = base64.b64encode(rf.read()).decode()
+                                    audio_mime = "video/webm" if ext == "webm" else "video/mp4"
+
+                            cap = cv2.VideoCapture(raw_path)
+                            fps = cap.get(cv2.CAP_PROP_FPS) or 15
+                            w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+                            h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                            out = cv2.VideoWriter(out_vid, cv2.VideoWriter_fourcc(*'VP80'), fps, (w, h))
+                            while True:
+                                ret, frame = cap.read()
+                                if not ret:
+                                    break
+                                out.write(process_chroma_frame(frame, chroma_sensitivity, edge_clean, feather_amount, kernel))
+                            cap.release()
+                            out.release()
+
+                            with open(out_vid, "rb") as f:
+                                b64 = base64.b64encode(f.read()).decode()
+                            st.session_state["media_items"].append({
+                                "id": uid,
+                                "name": f"[누끼] {name}",
+                                "is_image": False,
+                                "nutki": True,
+                                "mime": "video/webm",
+                                "b64": b64,
+                                "audio_b64": audio_b64,
+                                "audio_mime": audio_mime,
+                                "x": default_x,
+                                "y": default_y,
+                                "size": 45,
+                                "zoom": 1.0,
+                                "volume": 80,
+                                "muted": False
+                            })
+            st.success(f"{len(targets)}개 항목이 추가되었습니다!")
+
+# ==========================================
+# 2. 등록된 이미지/영상 개별 위치·크기·소리 설정
+# ==========================================
+items = st.session_state["media_items"]
+
+if not items:
+    st.info("👆 위에서 이미지나 영상을 1개 이상 추가하면 멀티 PIP 화면이 나타납니다.")
+else:
+    st.markdown("---")
+    top_c1, top_c2 = st.columns([2, 1])
+    with top_c1:
+        global_mute = st.checkbox("🔇 전체 사운드 일괄 음소거", value=False)
+    with top_c2:
+        if st.button("🗑️ 목록 전체 비우기"):
+            st.session_state["media_items"] = []
+            st.rerun()
+
+    st.markdown("##### 🎛️ 등록된 미디어 개별 배치 및 사운드 조절")
+    to_delete = None
+    for i, item in enumerate(items):
+        with st.expander(f"#{i+1} {item['name']}", expanded=(len(items) <= 3)):
+            r1c1, r1c2, r1c3, r1c4 = st.columns([2, 2, 2, 1])
+            with r1c1:
+                item["x"] = st.slider("가로 위치 (%)", 0, 90, item["x"], 2, key=f"x_{item['id']}")
+            with r1c2:
+                item["y"] = st.slider("세로 위치 (%)", 0, 90, item["y"], 2, key=f"y_{item['id']}")
+            with r1c3:
+                item["size"] = st.slider("화면 크기 (%)", 15, 100, item["size"], 5, key=f"sz_{item['id']}")
+            with r1c4:
+                if st.button("삭제", key=f"del_{item['id']}"):
+                    to_delete = i
+
+            r2c1, r2c2, r2c3 = st.columns([2, 2, 1])
+            with r2c1:
+                item["zoom"] = st.slider("내부 확대 (Zoom)", 1.0, 3.0, item["zoom"], 0.1, key=f"zm_{item['id']}")
+            with r2c2:
+                if not item["is_image"]:
+                    item["volume"] = st.slider("개별 볼륨 (%)", 0, 100, item["volume"], 5, key=f"vol_{item['id']}", disabled=global_mute)
+            with r2c3:
+                if not item["is_image"]:
+                    item["muted"] = st.checkbox("음소거", value=item["muted"], key=f"mt_{item['id']}", disabled=global_mute)
+
+    if to_delete is not None:
+        st.session_state["media_items"].pop(to_delete)
+        st.rerun()
+
+    # ==========================================
+    # 3. 멀티 캔버스 합성 PIP & 멀티 팝업 실행기
+    # ==========================================
+    st.markdown("##### 🖥️ 멀티 화면 미리보기 및 PIP 실행")
+    bg_color = st.color_picker("합성 배경 색상 선택", "#111111")
+
+    # JS로 넘길 가벼운 메타데이터 구성
+    js_items_meta = []
+    media_elements_html = ""
+    for item in items:
+        el_id = f"media_{item['id']}"
+        aud_id = f"audio_{item['id']}"
+        if item["is_image"]:
+            media_elements_html += f'<img id="{el_id}" src="data:{item["mime"]};base64,{item["b64"]}" style="display:none;" />\n'
+        else:
+            media_elements_html += f'<video id="{el_id}" src="data:{item["mime"]};base64,{item["b64"]}" autoplay loop muted playsinline style="display:none;"></video>\n'
+            if item["nutki"] and item["audio_b64"]:
+                media_elements_html += f'<video id="{aud_id}" src="data:{item["audio_mime"]};base64,{item["audio_b64"]}" autoplay loop playsinline style="display:none;"></video>\n'
+            elif not item["nutki"]:
+                # 비누끼 영상은 원본 비디오 태그 자체에서 소리 출력
+                pass
+
+        eff_vol = 0.0 if (global_mute or item["muted"]) else (item["volume"] / 100.0)
+        eff_mute = bool(global_mute or item["muted"])
+
+        js_items_meta.append({
+            "id": item["id"],
+            "name": item["name"],
+            "is_image": item["is_image"],
+            "nutki": item["nutki"],
+            "x": item["x"],
+            "y": item["y"],
+            "size": item["size"],
+            "zoom": item["zoom"],
+            "vol": eff_vol,
+            "muted": eff_mute
+        })
+
+    meta_json = json.dumps(js_items_meta)
+
+    multi_pip_html = f"""
+    <div style="text-align:center; background:#222; padding:15px; border-radius:10px;">
+        {media_elements_html}
+        <canvas id="stageCanvas" width="800" height="500" style="width:100%; max-height:360px; object-fit:contain; border-radius:8px; background:{bg_color};"></canvas>
+        <video id="stagePipStream" autoplay muted playsinline style="display:none;"></video>
+        <br>
+        <div style="margin-top:12px; display:flex; justify-content:center; gap:10px; flex-wrap:wrap;">
+            <button id="openMultiPipBtn" style="padding:12px 20px; font-size:15px; font-weight:bold; cursor:pointer; background:#ff4b4b; color:white; border:none; border-radius:8px;">
+                📌 한 PIP 창에 모두 합쳐서 띄우기
+            </button>
+            <button id="openSeparateWindowsBtn" style="padding:12px 20px; font-size:15px; font-weight:bold; cursor:pointer; background:#2b7de9; color:white; border:none; border-radius:8px;">
+                🪟 각각 별도 팝업 창으로 여러 개 띄우기
+            </button>
+            <button id="closeMultiPipBtn" style="padding:12px 20px; font-size:15px; font-weight:bold; cursor:pointer; background:#555; color:white; border:none; border-radius:8px;">
+                ❌ 열려 있는 PIP 창 닫기
             </button>
         </div>
-        <script>
-            const isImg = {'true' if is_image else 'false'};
-            const v = document.getElementById('cleanVideo');
-            const img = document.getElementById('cleanImg');
-            const canvas = document.getElementById('cleanCanvas');
-            const ctx = canvas.getContext('2d');
-            const pipStream = document.getElementById('cleanPipStream');
+    </div>
 
-            const zoom = {zoom};
-            const panX = {pan_x} / 100.0;
-            const panY = {pan_y} / 100.0;
-            const targetVol = {effective_volume};
-            const targetMute = {'true' if is_muted else 'false'};
+    <script>
+        const items = {meta_json};
+        const stage = document.getElementById('stageCanvas');
+        const ctx = stage.getContext('2d');
+        const pipStream = document.getElementById('stagePipStream');
+        const bgColor = "{bg_color}";
 
-            if (!isImg && v) {{
-                v.muted = targetMute;
-                v.volume = targetVol;
-                v.loop = true;
-                v.addEventListener('ended', () => {{
-                    v.currentTime = 0;
-                    v.play();
-                }});
-            }}
+        // 오프스크린 캔버스(누끼 투명화 처리용)
+        const offCanvas = document.createElement('canvas');
+        const offCtx = offCanvas.getContext('2d', {{ willReadFrequently: true }});
 
-            function draw() {{
-                const src = isImg ? img : v;
-                const ready = isImg ? (img && img.complete && img.naturalWidth > 0) : (v && v.readyState >= 2 && v.videoWidth > 0);
-
-                if (ready) {{
-                    const natW = isImg ? img.naturalWidth : v.videoWidth;
-                    const natH = isImg ? img.naturalHeight : v.videoHeight;
-
-                    if (canvas.width !== natW) {{
-                        canvas.width = natW;
-                        canvas.height = natH;
+        // 각 미디어 재생 및 사운드 초기화
+        items.forEach(item => {{
+            if (!item.is_image) {{
+                const v = document.getElementById('media_' + item.id);
+                const aud = document.getElementById('audio_' + item.id);
+                if (v) {{
+                    v.loop = true;
+                    if (!item.nutki) {{
+                        v.muted = item.muted;
+                        v.volume = item.vol;
                     }}
-                    const sw = natW / zoom;
-                    const sh = natH / zoom;
-                    const maxShiftX = (natW - sw) / 2;
-                    const maxShiftY = (natH - sh) / 2;
-                    const sx = maxShiftX + (panX * 2 * maxShiftX);
-                    const sy = maxShiftY + (panY * 2 * maxShiftY);
-
-                    ctx.clearRect(0, 0, canvas.width, canvas.height);
-                    ctx.drawImage(src, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+                    v.addEventListener('ended', () => {{
+                        v.currentTime = 0;
+                        v.play().catch(() => {{}});
+                        if (aud) {{
+                            aud.currentTime = 0;
+                            aud.play().catch(() => {{}});
+                        }}
+                    }});
+                    v.play().catch(() => {{
+                        v.muted = true;
+                        v.play().catch(() => {{}});
+                    }});
                 }}
-                requestAnimationFrame(draw);
+                if (aud) {{
+                    aud.loop = true;
+                    aud.muted = item.muted;
+                    aud.volume = item.vol;
+                    aud.play().catch(() => {{}});
+                }}
             }}
+        }});
 
-            if (isImg) {{
-                requestAnimationFrame(draw);
-            }} else if (v) {{
-                v.play().then(() => requestAnimationFrame(draw)).catch(() => {{
-                    v.muted = true;
-                    v.play().then(() => requestAnimationFrame(draw));
-                }});
-            }}
+        function drawStage() {{
+            ctx.fillStyle = bgColor;
+            ctx.fillRect(0, 0, stage.width, stage.height);
 
-            document.getElementById('cleanPipBtn').addEventListener('click', async () => {{
-                try {{
-                    if (!isImg && v) {{
-                        v.muted = targetMute;
-                        v.volume = targetVol;
-                        await v.play();
+            items.forEach(item => {{
+                const el = document.getElementById('media_' + item.id);
+                if (!el) return;
+
+                const ready = item.is_image ? (el.complete && el.naturalWidth > 0) : (el.readyState >= 2 && el.videoWidth > 0);
+                if (!ready) return;
+
+                const natW = item.is_image ? el.naturalWidth : el.videoWidth;
+                const natH = item.is_image ? el.naturalHeight : el.videoHeight;
+
+                // 줌(확대) 영역 계산
+                const sw = natW / item.zoom;
+                const sh = natH / item.zoom;
+                const sx = (natW - sw) / 2;
+                const sy = (natH - sh) / 2;
+
+                // 스테이지 내 배치 크기 및 좌표 계산
+                const drawW = stage.width * (item.size / 100.0);
+                const drawH = drawW * (natH / natW);
+                const dx = stage.width * (item.x / 100.0);
+                const dy = stage.height * (item.y / 100.0);
+
+                if (item.nutki) {{
+                    offCanvas.width = Math.max(1, Math.round(drawW));
+                    offCanvas.height = Math.max(1, Math.round(drawH));
+                    offCtx.clearRect(0, 0, offCanvas.width, offCanvas.height);
+                    offCtx.drawImage(el, sx, sy, sw, sh, 0, 0, offCanvas.width, offCanvas.height);
+
+                    let frame = offCtx.getImageData(0, 0, offCanvas.width, offCanvas.height);
+                    let d = frame.data;
+                    for (let i = 0; i < d.length; i += 4) {{
+                        let brightness = Math.max(d[i], d[i+1], d[i+2]);
+                        if (brightness < 14) {{
+                            d[i+3] = 0;
+                        }} else if (brightness < 35) {{
+                            d[i+3] = Math.round(((brightness - 14) / 21) * 255);
+                        }}
                     }}
-                    const stream = canvas.captureStream(30);
-                    pipStream.srcObject = stream;
-                    await pipStream.play();
-                    await pipStream.requestPictureInPicture();
-                }} catch (err) {{
-                    alert("PIP 실행 오류: " + err.message);
+                    offCtx.putImageData(frame, 0, 0);
+                    ctx.drawImage(offCanvas, dx, dy);
+                }} else {{
+                    ctx.drawImage(el, sx, sy, sw, sh, dx, dy, drawW, drawH);
                 }}
             }});
-        </script>
-        """
-        components.html(clean_pip_html, height=450)
 
-# ==========================================
-# 2. 초록 배경 캐릭터 누끼 PIP (누끼 O + 업그레이드 + 오디오 동기화)
-# ==========================================
-elif "2." in mode:
-    st.markdown("##### 🎛️ 초록 배경 누끼 정밀 조절 (업그레이드)")
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        chroma_sensitivity = st.slider(
-            "초록색 민감도 (낮을수록 넓게 제거)",
-            min_value=25, max_value=130, value=65, step=5
-        )
-    with col2:
-        edge_clean = st.slider(
-            "초록 잔상(테두리) 억제",
-            min_value=0, max_value=60, value=25, step=5
-        )
-    with col3:
-        feather_amount = st.slider(
-            "경계면 부드럽게 (페더링)",
-            min_value=0, max_value=10, value=3, step=1
-        )
+            requestAnimationFrame(drawStage);
+        }}
 
-    def process_chroma_frame(frame, sensitivity, edge, feather, kernel):
-        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-        lower_green = np.array([30, sensitivity, sensitivity])
-        upper_green = np.array([92, 255, 255])
-        mask = cv2.inRange(hsv, lower_green, upper_green)
+        requestAnimationFrame(drawStage);
 
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1)
-        if edge > 0:
-            iterations = max(1, edge // 20)
-            mask = cv2.dilate(mask, kernel, iterations=iterations)
+        // 1) 한 PIP 창에 모두 합쳐서 띄우기
+        document.getElementById('openMultiPipBtn').addEventListener('click', async () => {{
+            try {{
+                items.forEach(item => {{
+                    if (!item.is_image) {{
+                        const v = document.getElementById('media_' + item.id);
+                        const aud = document.getElementById('audio_' + item.id);
+                        if (v && !item.nutki) {{
+                            v.muted = item.muted;
+                            v.volume = item.vol;
+                            v.play().catch(() => {{}});
+                        }}
+                        if (aud) {{
+                            aud.muted = item.muted;
+                            aud.volume = item.vol;
+                            aud.play().catch(() => {{}});
+                        }}
+                    }}
+                }});
+                const stream = stage.captureStream(30);
+                pipStream.srcObject = stream;
+                await pipStream.play();
+                await pipStream.requestPictureInPicture();
+            }} catch (err) {{
+                alert("PIP 실행 오류: " + err.message);
+            }}
+        }});
 
-        if feather > 0:
-            ksize = feather * 2 + 1
-            alpha = cv2.GaussianBlur(255 - mask, (ksize, ksize), 0).astype(np.float32) / 255.0
-        else:
-            alpha = (255 - mask).astype(np.float32) / 255.0
+        // 2) 각각 별도 팝업 창으로 여러 개 띄우기
+        document.getElementById('openSeparateWindowsBtn').addEventListener('click', () => {{
+            items.forEach((item, idx) => {{
+                const el = document.getElementById('media_' + item.id);
+                if (!el) return;
+                const left = 50 + (idx * 60);
+                const top = 50 + (idx * 60);
+                const win = window.open("", "pip_item_" + item.id, `width=320,height=320,left=${{left}},top=${{top}},menubar=no,toolbar=no,location=no,status=no,resizable=yes`);
+                if (!win) {{
+                    alert("브라우저 주소창 오른쪽에서 '팝업 차단 해제(항상 허용)'를 눌러주세요!");
+                    return;
+                }}
+                win.document.write(`
+                    <html><body style="margin:0;background:#111;display:flex;align-items:center;justify-content:center;overflow:hidden;">
+                    ${{item.is_image 
+                        ? `<img src="${{el.src}}" style="max-width:100vw;max-height:100vh;object-fit:contain;" />`
+                        : `<video src="${{el.src}}" autoplay loop ${{item.muted ? 'muted' : ''}} playsinline style="max-width:100vw;max-height:100vh;object-fit:contain;"></video>`
+                    }}
+                    </body></html>
+                `);
+                win.document.close();
+            }});
+        }});
 
-        b, g, r = cv2.split(frame)
-        if edge > 0:
-            max_rb = np.maximum(r, b)
-            green_excess = g.astype(np.int16) - max_rb.astype(np.int16)
-            spill_threshold = max(5, 65 - edge)
-            spill_mask = green_excess > spill_threshold
-            g[spill_mask] = max_rb[spill_mask]
-            frame = cv2.merge([b, g, r])
-
-        return (frame.astype(np.float32) * alpha[:, :, np.newaxis]).astype(np.uint8)
-
-    if st.button("🚀 고품질 배경 제거(누끼) 시작하기"):
-        with st.spinner("초록 배경 제거 및 경계면 보정 중입니다..."):
-            try:
-                raw_file, is_image = get_input_media("temp_media")
-                if raw_file:
-                    kernel = np.ones((3, 3), np.uint8)
-                    ext = raw_file.split(".")[-1].lower()
-
-                    if is_image and ext != "gif":
-                        # 단일 정지 이미지 누끼 처리 (0.1초 완료)
-                        img = cv2.imread(raw_file)
-                        processed = process_chroma_frame(img, chroma_sensitivity, edge_clean, feather_amount, kernel)
-                        out_img = "character_transparent.png"
-                        cv2.imwrite(out_img, processed)
-                        with open(out_img, "rb") as f:
-                            st.session_state["b64_media"] = base64.b64encode(f.read()).decode()
-                        st.session_state["nutki_is_image"] = True
-                        st.session_state["orig_audio_b64"] = ""
-                    else:
-                        # 동영상 또는 움직이는 GIF 누끼 처리
-                        out_file = "character_transparent.webm"
-                        if os.path.exists(out_file):
-                            os.remove(out_file)
-
-                        if not is_image:
-                            with open(raw_file, "rb") as rf:
-                                st.session_state["orig_audio_b64"] = base64.b64encode(rf.read()).decode()
-                                st.session_state["orig_audio_mime"] = "video/webm" if ext == "webm" else "video/mp4"
-                        else:
-                            st.session_state["orig_audio_b64"] = ""
-
-                        cap = cv2.VideoCapture(raw_file)
-                        fps = cap.get(cv2.CAP_PROP_FPS) or 15
-                        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-                        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-
-                        fourcc = cv2.VideoWriter_fourcc(*'VP80')
-                        out = cv2.VideoWriter(out_file, fourcc, fps, (w, h))
-
-                        while True:
-                            ret, frame = cap.read()
-                            if not ret:
-                                break
-                            processed = process_chroma_frame(frame, chroma_sensitivity, edge_clean, feather_amount, kernel)
-                            out.write(processed)
-
-                        cap.release()
-                        out.release()
-
-                        with open(out_file, "rb") as f:
-                            st.session_state["b64_media"] = base64.b64encode(f.read()).decode()
-                        st.session_state["nutki_is_image"] = False
-            except Exception as e:
-                st.error(f"변환 중 오류가 발생했습니다: {e}")
-
-    if "b64_media" in st.session_state:
-        st.success("변환 완료! 확대 설정을 맞춘 뒤 PIP 버튼을 누르세요.")
-        
-        zoom, pan_x, pan_y = render_zoom_controls("char")
-        scale_percent = st.slider("🔍 미리보기 창 크기 조절 (%)", min_value=50, max_value=200, value=100, step=10)
-        scale_factor = scale_percent / 100.0
-
-        nutki_is_img = st.session_state.get("nutki_is_image", False)
-        audio_b64 = st.session_state.get("orig_audio_b64", "")
-        audio_mime = st.session_state.get("orig_audio_mime", "video/mp4")
-
-        src_tag = (
-            f'<img id="srcImg" src="data:image/png;base64,{st.session_state["b64_media"]}" style="display:none;" />'
-            if nutki_is_img else
-            f'<video id="srcVideo" src="data:video/webm;base64,{st.session_state["b64_media"]}" autoplay loop muted playsinline style="display:none;"></video>'
-        )
-
-        audio_tag = (
-            f'<video id="audioSyncVideo" src="data:{audio_mime};base64,{audio_b64}" autoplay loop playsinline style="display:none;"></video>'
-            if (not nutki_is_img and audio_b64) else ""
-        )
-
-        html_template = """
-        <div style="text-align:center; background:#222; padding:15px; border-radius:10px;">
-            SRC_TAG
-            AUDIO_TAG
-            <canvas id="charCanvas" width="320" height="240" style="background: transparent; max-width: 100%;"></canvas>
-            <video id="pipStreamVideo" autoplay muted playsinline style="display:none;"></video>
-            <br>
-            <button id="pipBtn" style="margin-top:10px; padding:12px 24px; font-size:16px; font-weight:bold; cursor:pointer; background:#ff4b4b; color:white; border:none; border-radius:8px;">
-                📌 캐릭터 화면 최상단(PIP)에 고정하기
-            </button>
-        </div>
-        <script>
-            const isImg = IS_IMG_VALUE;
-            const video = document.getElementById('srcVideo');
-            const img = document.getElementById('srcImg');
-            const audioVideo = document.getElementById('audioSyncVideo');
-            const canvas = document.getElementById('charCanvas');
-            const ctx = canvas.getContext('2d', { willReadFrequently: true });
-            const pipStreamVideo = document.getElementById('pipStreamVideo');
-            
-            const scale = SCALE_VALUE;
-            const zoom = ZOOM_VALUE;
-            const panX = PAN_X_VALUE / 100.0;
-            const panY = PAN_Y_VALUE / 100.0;
-            const targetVol = VOL_VALUE;
-            const targetMute = MUTE_VALUE;
-
-            if (!isImg && video) {
-                video.loop = true;
-                video.addEventListener('ended', () => {
-                    video.currentTime = 0;
-                    video.play();
-                    if (audioVideo) {
-                        audioVideo.currentTime = 0;
-                        audioVideo.play().catch(() => {});
-                    }
-                });
-            }
-            if (audioVideo) {
-                audioVideo.loop = true;
-                audioVideo.muted = targetMute;
-                audioVideo.volume = targetVol;
-            }
-
-            function draw() {
-                const src = isImg ? img : video;
-                const ready = isImg ? (img && img.complete && img.naturalWidth > 0) : (video && video.readyState >= 2 && video.videoWidth > 0);
-
-                if (ready) {
-                    const natW = isImg ? img.naturalWidth : video.videoWidth;
-                    const natH = isImg ? img.naturalHeight : video.videoHeight;
-
-                    if (canvas.width !== natW) {
-                        canvas.width = natW;
-                        canvas.height = natH;
-                        canvas.style.width = Math.round(natW * scale) + "px";
-                        canvas.style.height = Math.round(natH * scale) + "px";
-                    }
-
-                    const sw = natW / zoom;
-                    const sh = natH / zoom;
-                    const maxShiftX = (natW - sw) / 2;
-                    const maxShiftY = (natH - sh) / 2;
-                    const sx = maxShiftX + (panX * 2 * maxShiftX);
-                    const sy = maxShiftY + (panY * 2 * maxShiftY);
-
-                    ctx.clearRect(0, 0, canvas.width, canvas.height);
-                    ctx.drawImage(src, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
-                    
-                    let frame = ctx.getImageData(0, 0, canvas.width, canvas.height);
-                    let l = frame.data.length / 4;
-                    for (let i = 0; i < l; i++) {
-                        let r = frame.data[i * 4 + 0];
-                        let g = frame.data[i * 4 + 1];
-                        let b = frame.data[i * 4 + 2];
-                        let brightness = Math.max(r, g, b);
-                        if (brightness < 14) {
-                            frame.data[i * 4 + 3] = 0;
-                        } else if (brightness < 35) {
-                            frame.data[i * 4 + 3] = Math.round(((brightness - 14) / 21) * 255);
-                        }
-                    }
-                    ctx.putImageData(frame, 0, 0);
-                }
-                requestAnimationFrame(draw);
-            }
-
-            if (isImg) {
-                requestAnimationFrame(draw);
-            } else if (video) {
-                video.play().then(() => {
-                    if (audioVideo) {
-                        audioVideo.currentTime = video.currentTime;
-                        audioVideo.play().catch(() => {});
-                    }
-                    requestAnimationFrame(draw);
-                }).catch(() => {
-                    requestAnimationFrame(draw);
-                });
-            }
-
-            document.getElementById('pipBtn').addEventListener('click', async () => {
-                try {
-                    if (audioVideo) {
-                        audioVideo.muted = targetMute;
-                        audioVideo.volume = targetVol;
-                        if (video) audioVideo.currentTime = video.currentTime;
-                        await audioVideo.play().catch(() => {});
-                    }
-
-                    const stream = canvas.captureStream(30);
-                    pipStreamVideo.srcObject = stream;
-                    await pipStreamVideo.play();
-                    await pipStreamVideo.requestPictureInPicture();
-                } catch (err) {
-                    alert("PIP 실행 오류: " + err.message);
-                }
-            });
-        </script>
-        """
-        pip_html = (
-            html_template
-            .replace("SRC_TAG", src_tag)
-            .replace("AUDIO_TAG", audio_tag)
-            .replace("IS_IMG_VALUE", "true" if nutki_is_img else "false")
-            .replace("SCALE_VALUE", str(scale_factor))
-            .replace("ZOOM_VALUE", str(zoom))
-            .replace("PAN_X_VALUE", str(pan_x))
-            .replace("PAN_Y_VALUE", str(pan_y))
-            .replace("VOL_VALUE", str(effective_volume))
-            .replace("MUTE_VALUE", "true" if is_muted else "false")
-        )
-        components.html(pip_html, height=560)
+        // 3) 열려 있는 PIP 창 닫기
+        document.getElementById('closeMultiPipBtn').addEventListener('click', async () => {{
+            try {{
+                if (document.pictureInPictureElement) {{
+                    await document.exitPictureInPicture();
+                }} else {{
+                    alert("현재 열려 있는 PIP 창이 없습니다.");
+                }}
+            }} catch (err) {{
+                alert("PIP 닫기 오류: " + err.message);
+            }}
+        }});
+    </script>
+    """
+    components.html(multi_pip_html, height=480)
