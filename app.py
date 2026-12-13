@@ -8,6 +8,9 @@ import base64
 import glob
 import json
 import uuid
+import requests
+from PIL import Image
+from rembg import remove, new_session
 
 st.set_page_config(page_title="멀티 PIP 캐릭터 뷰어", layout="centered")
 st.title("✨ 멀티 이미지 & 영상 PIP 플레이어")
@@ -17,16 +20,55 @@ if "media_items" not in st.session_state:
 
 IMAGE_EXTS = {"png", "jpg", "jpeg", "gif", "webp"}
 
-def download_youtube(url, out_prefix):
+@st.cache_resource
+def get_rembg_session():
+    return new_session("u2netp")
+
+def try_cobalt_fallback(url, out_prefix):
+    """yt-dlp가 봇 차단에 걸렸을 때 공개 cobalt API 인스턴스를 통해 우회 다운로드 시도"""
+    cobalt_endpoints = [
+        "https://api.cobalt.tools/",
+        "https://cobalt-api.kwiatekmiki.com/",
+        "https://cobalt.api.timelessnesses.me/"
+    ]
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json"
+    }
+    payload = {
+        "url": url,
+        "videoQuality": "720",
+        "filenameStyle": "basic"
+    }
+    for endpoint in cobalt_endpoints:
+        try:
+            res = requests.post(endpoint, json=payload, headers=headers, timeout=12)
+            if res.status_code == 200:
+                data = res.json()
+                dl_url = data.get("url")
+                if dl_url:
+                    vid_res = requests.get(dl_url, timeout=30)
+                    if vid_res.status_code == 200 and len(vid_res.content) > 10000:
+                        out_path = f"{out_prefix}.mp4"
+                        with open(out_path, "wb") as f:
+                            f.write(vid_res.content)
+                        return out_path
+        except Exception:
+            continue
+    return None
+
+def download_youtube(url, out_prefix, cookie_path=None):
     for f in glob.glob(f"{out_prefix}.*"):
         if os.path.exists(f):
             os.remove(f)
 
+    # 1순위: 쿠키가 제공된 경우 또는 다중 클라이언트로 yt-dlp 시도
     client_orders = [
         ['tv', 'mweb'],
         ['android', 'ios'],
-        ['web_creator', 'web']
+        ['web']
     ]
+    
     last_error = None
     for clients in client_orders:
         ydl_opts = {
@@ -43,6 +85,9 @@ def download_youtube(url, out_prefix):
                 }
             }
         }
+        if cookie_path and os.path.exists(cookie_path):
+            ydl_opts['cookiefile'] = cookie_path
+
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 ydl.download([url])
@@ -52,7 +97,16 @@ def download_youtube(url, out_prefix):
         except Exception as e:
             last_error = e
             continue
-    raise Exception(f"유튜브 포맷 차단됨 ({last_error}). 파일 직접 업로드를 이용해 주세요.")
+
+    # 2순위: 봇 차단 시 외부 중계(cobalt) 우회 시도
+    fallback_file = try_cobalt_fallback(url, out_prefix)
+    if fallback_file:
+        return fallback_file, False
+
+    raise Exception(
+        f"유튜브 봇 차단됨 ({last_error}).\n"
+        "💡 아래 '🍪 유튜브 쿠키(cookies.txt) 첨부'에 쿠키 파일을 올리거나 '📁 내 기기 파일 직접 올리기'를 이용해 주세요."
+    )
 
 def process_chroma_frame(frame, sensitivity, edge, feather, kernel):
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
@@ -82,6 +136,17 @@ def process_chroma_frame(frame, sensitivity, edge, feather, kernel):
 
     return (frame.astype(np.float32) * alpha[:, :, np.newaxis]).astype(np.uint8)
 
+def process_ai_frame(frame_bgr, session):
+    rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+    pil_in = Image.fromarray(rgb)
+    pil_out = remove(pil_in, session=session)
+    rgba = np.array(pil_out)
+    
+    rgb_out = rgba[:, :, :3].astype(np.float32)
+    alpha = (rgba[:, :, 3:4].astype(np.float32)) / 255.0
+    blended_rgb = (rgb_out * alpha).astype(np.uint8)
+    return cv2.cvtColor(blended_rgb, cv2.COLOR_RGB2BGR)
+
 # ==========================================
 # 1. 미디어(이미지/영상) 목록에 추가하기
 # ==========================================
@@ -94,6 +159,8 @@ with st.expander("➕ 새 이미지 또는 영상 추가하기 (여러 개 등�
 
     uploaded_files = None
     youtube_url = ""
+    cookie_file = None
+
     if "파일" in source_type:
         uploaded_files = st.file_uploader(
             "이미지 또는 영상 선택 (Ctrl/Shift로 여러 개 동시 선택 가능)",
@@ -102,11 +169,21 @@ with st.expander("➕ 새 이미지 또는 영상 추가하기 (여러 개 등�
         )
     else:
         youtube_url = st.text_input("유튜브 링크 입력:", placeholder="https://www.youtube.com/shorts/...")
+        with st.expander("🍪 유튜브 봇 차단(Sign in to confirm) 해결용 쿠키 첨부 (선택사항)"):
+            st.caption("크롬 확장프로그램 'Get cookies.txt LOCALLY'로 유튜브에서 추출한 cookies.txt 파일을 올리면 봇 차단이 100% 해제됩니다.")
+            cookie_file = st.file_uploader("cookies.txt 파일 선택", type=["txt"], key="yt_cookie_uploader")
 
-    use_nutki = st.checkbox("🟢 초록 배경(크로마키) 누끼 따서 추가하기", value=False)
+    nutki_mode = st.radio(
+        "배경 제거(누끼) 방식 선택:",
+        [
+            "없음 (원본 그대로 사용 · 투명 PNG 포함)",
+            "🟢 초록 배경(크로마키) 누끼 (빠르고 정밀함)",
+            "🤖 일반 배경 자동 AI 누끼 (rembg · 이미지 및 짧은 영상용)"
+        ]
+    )
     
     chroma_sensitivity, edge_clean, feather_amount = 65, 25, 3
-    if use_nutki:
+    if "크로마키" in nutki_mode:
         c1, c2, c3 = st.columns(3)
         with c1:
             chroma_sensitivity = st.slider("초록 민감도", 25, 130, 65, 5)
@@ -114,6 +191,8 @@ with st.expander("➕ 새 이미지 또는 영상 추가하기 (여러 개 등�
             edge_clean = st.slider("초록 잔상 억제", 0, 60, 25, 5)
         with c3:
             feather_amount = st.slider("경계 페더링", 0, 10, 3, 1)
+    elif "AI 누끼" in nutki_mode:
+        st.caption("💡 일반 사진/일러스트는 1~2초 만에 처리되며, 동영상은 프레임당 연산이 필요해 5초 이내 짧은 영상 사용을 권장합니다.")
 
     if st.button("📥 목록에 추가하기", type="primary"):
         targets = []
@@ -133,20 +212,32 @@ with st.expander("➕ 새 이미지 또는 영상 추가하기 (여러 개 등�
                 st.warning("유튜브 링크를 입력해주세요.")
             else:
                 try:
+                    cookie_path = None
+                    if cookie_file is not None:
+                        cookie_path = "temp_yt_cookies.txt"
+                        with open(cookie_path, "wb") as cf:
+                            cf.write(cookie_file.getvalue())
+
                     uid = str(uuid.uuid4())[:8]
-                    path, is_img = download_youtube(youtube_url, f"yt_{uid}")
+                    path, is_img = download_youtube(youtube_url, f"yt_{uid}", cookie_path=cookie_path)
                     ext = path.split(".")[-1].lower()
                     targets.append((f"유튜브_{uid}", path, is_img, ext))
                 except Exception as e:
                     st.error(str(e))
 
         if targets:
-            with st.spinner("미디어를 처리하여 목록에 추가하는 중입니다..."):
+            is_ai = "AI 누끼" in nutki_mode
+            is_chroma = "크로마키" in nutki_mode
+            use_nutki = is_ai or is_chroma
+
+            spinner_msg = "AI가 배경을 분석하여 누끼를 따는 중입니다..." if is_ai else "미디어를 처리하여 목록에 추가하는 중입니다..."
+            with st.spinner(spinner_msg):
                 kernel = np.ones((3, 3), np.uint8)
+                ai_session = get_rembg_session() if is_ai else None
+
                 for name, raw_path, is_img, ext in targets:
                     uid = str(uuid.uuid4())[:8]
                     idx = len(st.session_state["media_items"])
-                    # 여러 개 추가 시 겹치지 않게 초기 위치 분산
                     default_x = min(75, 10 + (idx * 25) % 70)
                     default_y = min(75, 10 + (idx // 3) * 30)
 
@@ -172,16 +263,21 @@ with st.expander("➕ 새 이미지 또는 영상 추가하기 (여러 개 등�
                             "muted": False
                         })
                     else:
+                        tag_prefix = "[AI누끼]" if is_ai else "[초록누끼]"
                         if is_img and ext != "gif":
                             img = cv2.imread(raw_path)
-                            processed = process_chroma_frame(img, chroma_sensitivity, edge_clean, feather_amount, kernel)
+                            if is_ai:
+                                processed = process_ai_frame(img, ai_session)
+                            else:
+                                processed = process_chroma_frame(img, chroma_sensitivity, edge_clean, feather_amount, kernel)
+                            
                             out_img = f"nutki_{uid}.png"
                             cv2.imwrite(out_img, processed)
                             with open(out_img, "rb") as f:
                                 b64 = base64.b64encode(f.read()).decode()
                             st.session_state["media_items"].append({
                                 "id": uid,
-                                "name": f"[누끼] {name}",
+                                "name": f"{tag_prefix} {name}",
                                 "is_image": True,
                                 "nutki": True,
                                 "mime": "image/png",
@@ -208,11 +304,16 @@ with st.expander("➕ 새 이미지 또는 영상 추가하기 (여러 개 등�
                             w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
                             h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
                             out = cv2.VideoWriter(out_vid, cv2.VideoWriter_fourcc(*'VP80'), fps, (w, h))
+                            
                             while True:
                                 ret, frame = cap.read()
                                 if not ret:
                                     break
-                                out.write(process_chroma_frame(frame, chroma_sensitivity, edge_clean, feather_amount, kernel))
+                                if is_ai:
+                                    processed = process_ai_frame(frame, ai_session)
+                                else:
+                                    processed = process_chroma_frame(frame, chroma_sensitivity, edge_clean, feather_amount, kernel)
+                                out.write(processed)
                             cap.release()
                             out.release()
 
@@ -220,7 +321,7 @@ with st.expander("➕ 새 이미지 또는 영상 추가하기 (여러 개 등�
                                 b64 = base64.b64encode(f.read()).decode()
                             st.session_state["media_items"].append({
                                 "id": uid,
-                                "name": f"[누끼] {name}",
+                                "name": f"{tag_prefix} {name}",
                                 "is_image": False,
                                 "nutki": True,
                                 "mime": "video/webm",
@@ -288,7 +389,6 @@ else:
     st.markdown("##### 🖥️ 멀티 화면 미리보기 및 PIP 실행")
     bg_color = st.color_picker("합성 배경 색상 선택", "#111111")
 
-    # JS로 넘길 가벼운 메타데이터 구성
     js_items_meta = []
     media_elements_html = ""
     for item in items:
@@ -300,9 +400,6 @@ else:
             media_elements_html += f'<video id="{el_id}" src="data:{item["mime"]};base64,{item["b64"]}" autoplay loop muted playsinline style="display:none;"></video>\n'
             if item["nutki"] and item["audio_b64"]:
                 media_elements_html += f'<video id="{aud_id}" src="data:{item["audio_mime"]};base64,{item["audio_b64"]}" autoplay loop playsinline style="display:none;"></video>\n'
-            elif not item["nutki"]:
-                # 비누끼 영상은 원본 비디오 태그 자체에서 소리 출력
-                pass
 
         eff_vol = 0.0 if (global_mute or item["muted"]) else (item["volume"] / 100.0)
         eff_mute = bool(global_mute or item["muted"])
@@ -348,11 +445,9 @@ else:
         const pipStream = document.getElementById('stagePipStream');
         const bgColor = "{bg_color}";
 
-        // 오프스크린 캔버스(누끼 투명화 처리용)
         const offCanvas = document.createElement('canvas');
         const offCtx = offCanvas.getContext('2d', {{ willReadFrequently: true }});
 
-        // 각 미디어 재생 및 사운드 초기화
         items.forEach(item => {{
             if (!item.is_image) {{
                 const v = document.getElementById('media_' + item.id);
@@ -399,13 +494,11 @@ else:
                 const natW = item.is_image ? el.naturalWidth : el.videoWidth;
                 const natH = item.is_image ? el.naturalHeight : el.videoHeight;
 
-                // 줌(확대) 영역 계산
                 const sw = natW / item.zoom;
                 const sh = natH / item.zoom;
                 const sx = (natW - sw) / 2;
                 const sy = (natH - sh) / 2;
 
-                // 스테이지 내 배치 크기 및 좌표 계산
                 const drawW = stage.width * (item.size / 100.0);
                 const drawH = drawW * (natH / natW);
                 const dx = stage.width * (item.x / 100.0);
@@ -439,7 +532,6 @@ else:
 
         requestAnimationFrame(drawStage);
 
-        // 1) 한 PIP 창에 모두 합쳐서 띄우기
         document.getElementById('openMultiPipBtn').addEventListener('click', async () => {{
             try {{
                 items.forEach(item => {{
@@ -467,7 +559,6 @@ else:
             }}
         }});
 
-        // 2) 각각 별도 팝업 창으로 여러 개 띄우기
         document.getElementById('openSeparateWindowsBtn').addEventListener('click', () => {{
             items.forEach((item, idx) => {{
                 const el = document.getElementById('media_' + item.id);
@@ -491,7 +582,6 @@ else:
             }});
         }});
 
-        // 3) 열려 있는 PIP 창 닫기
         document.getElementById('closeMultiPipBtn').addEventListener('click', async () => {{
             try {{
                 if (document.pictureInPictureElement) {{
