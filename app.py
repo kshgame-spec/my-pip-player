@@ -145,16 +145,18 @@ def process_ai_frame(frame_bgr, session):
     return cv2.cvtColor(blended_rgb, cv2.COLOR_RGB2BGR)
 
 def convert_gif_to_webm(gif_path, out_webm, use_nutki, is_ai, ai_session, sensitivity, edge, feather, kernel):
-    """움직이는 GIF의 모든 프레임을 추출해 부드러운 반복 재생 WebM으로 변환"""
+    """움직이는 GIF의 모든 프레임을 추출해 브라우저에서 절대 멈추지 않는 WebM 루프 영상으로 변환"""
     pil_gif = Image.open(gif_path)
     durations = []
     frames_bgr = []
+    has_transparency = False
 
     for frame in ImageSequence.Iterator(pil_gif):
         dur = frame.info.get("duration", 60)
         durations.append(dur if dur > 0 else 60)
         rgba = np.array(frame.convert("RGBA"))
-        # 투명 배경 GIF인 경우 검정 배경 합성 후 BGR 변환
+        if np.any(rgba[:, :, 3] < 250):
+            has_transparency = True
         rgb = rgba[:, :, :3].astype(np.float32)
         alpha = rgba[:, :, 3:4].astype(np.float32) / 255.0
         blended = (rgb * alpha).astype(np.uint8)
@@ -162,7 +164,7 @@ def convert_gif_to_webm(gif_path, out_webm, use_nutki, is_ai, ai_session, sensit
         frames_bgr.append(bgr)
 
     if not frames_bgr:
-        return None
+        return None, False
 
     avg_dur_ms = sum(durations) / len(durations)
     fps = max(5.0, min(60.0, 1000.0 / avg_dur_ms))
@@ -179,7 +181,7 @@ def convert_gif_to_webm(gif_path, out_webm, use_nutki, is_ai, ai_session, sensit
             proc = bgr
         out.write(proc)
     out.release()
-    return out_webm
+    return out_webm, (use_nutki or has_transparency)
 
 # ==========================================
 # 1. 미디어(이미지/GIF/영상) 목록에 추가하기
@@ -278,20 +280,41 @@ with st.expander("➕ 새 이미지 · GIF · 영상 추가하기 (여러 개 �
                     is_static_img = ext in STATIC_IMAGE_EXTS
                     is_gif = (ext == "gif")
 
-                    # 1) 누끼 없이 원본 그대로 사용 (움직이는 GIF는 <img> 태그에서 프레임 자동 재생)
-                    if not use_nutki:
+                    # 움직이는 GIF는 누끼 유무와 관계없이 항상 프레임 추출 -> 부드러운 루프 WebM 영상으로 변환
+                    if is_gif:
+                        out_vid = f"gif_{uid}.webm"
+                        _, treat_as_transparent = convert_gif_to_webm(
+                            raw_path, out_vid, use_nutki, is_ai, ai_session,
+                            chroma_sensitivity, edge_clean, feather_amount, kernel
+                        )
+                        with open(out_vid, "rb") as f:
+                            b64 = base64.b64encode(f.read()).decode()
+                        tag_prefix = "[AI누끼] " if is_ai else ("[초록누끼] " if is_chroma else "[GIF] ")
+                        st.session_state["media_items"].append({
+                            "id": uid,
+                            "name": f"{tag_prefix}{name}",
+                            "is_image": False,
+                            "nutki": treat_as_transparent,
+                            "mime": "video/webm",
+                            "b64": b64,
+                            "audio_b64": "",
+                            "audio_mime": "",
+                            "x": default_x,
+                            "y": default_y,
+                            "size": 45,
+                            "zoom": 1.0,
+                            "volume": 0,
+                            "muted": True
+                        })
+                    elif not use_nutki:
                         with open(raw_path, "rb") as f:
                             b64 = base64.b64encode(f.read()).decode()
-                        mime_map = {
-                            "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
-                            "gif": "image/gif", "webp": "image/webp"
-                        }
-                        is_img_tag = (is_static_img or is_gif)
-                        mime = mime_map.get(ext, "image/png") if is_img_tag else ("video/webm" if ext == "webm" else "video/mp4")
+                        mime_map = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp"}
+                        mime = mime_map.get(ext, "image/png") if is_static_img else ("video/webm" if ext == "webm" else "video/mp4")
                         st.session_state["media_items"].append({
                             "id": uid,
                             "name": name,
-                            "is_image": is_img_tag,
+                            "is_image": is_static_img,
                             "nutki": False,
                             "mime": mime,
                             "b64": b64,
@@ -304,7 +327,6 @@ with st.expander("➕ 새 이미지 · GIF · 영상 추가하기 (여러 개 �
                             "volume": 80,
                             "muted": False
                         })
-                    # 2) 누끼 처리 적용
                     else:
                         tag_prefix = "[AI누끼]" if is_ai else "[초록누끼]"
                         if is_static_img:
@@ -329,30 +351,6 @@ with st.expander("➕ 새 이미지 · GIF · 영상 추가하기 (여러 개 �
                                 "zoom": 1.0,
                                 "volume": 80,
                                 "muted": False
-                            })
-                        elif is_gif:
-                            out_vid = f"nutki_{uid}.webm"
-                            convert_gif_to_webm(
-                                raw_path, out_vid, True, is_ai, ai_session,
-                                chroma_sensitivity, edge_clean, feather_amount, kernel
-                            )
-                            with open(out_vid, "rb") as f:
-                                b64 = base64.b64encode(f.read()).decode()
-                            st.session_state["media_items"].append({
-                                "id": uid,
-                                "name": f"{tag_prefix} {name}",
-                                "is_image": False,
-                                "nutki": True,
-                                "mime": "video/webm",
-                                "b64": b64,
-                                "audio_b64": "",
-                                "audio_mime": "",
-                                "x": default_x,
-                                "y": default_y,
-                                "size": 45,
-                                "zoom": 1.0,
-                                "volume": 0,
-                                "muted": True
                             })
                         else:
                             out_vid = f"nutki_{uid}.webm"
@@ -434,7 +432,8 @@ else:
             with r2c1:
                 item["zoom"] = st.slider("내부 확대 (Zoom)", 1.0, 3.0, item["zoom"], 0.1, key=f"zm_{item['id']}")
             with r2c2:
-                if not item["is_image"] and item.get("audio_b64") or (not item["is_image"] and not item["nutki"]):
+                has_audio = (not item["is_image"]) and (bool(item.get("audio_b64")) or not item["nutki"]) and (not item["name"].startswith("[GIF]"))
+                if has_audio:
                     item["volume"] = st.slider("볼륨 (%)", 0, 100, item["volume"], 5, key=f"vol_{item['id']}", disabled=global_mute)
                 else:
                     item["muted"] = True
@@ -448,7 +447,7 @@ else:
                 if st.button("🗑️ 삭제", key=f"del_{item['id']}"):
                     action = ("delete", i, None)
 
-            if not item["is_image"] and (item.get("audio_b64") or not item["nutki"]):
+            if has_audio:
                 item["muted"] = st.checkbox("이 영상만 음소거", value=item["muted"], key=f"mt_{item['id']}", disabled=global_mute)
 
     if action is not None:
@@ -460,7 +459,7 @@ else:
         st.rerun()
 
     # ==========================================
-    # 3. 멀티 캔버스 합성 PIP 실행기 (이미지/GIF도 영상처럼 주소창 없는 PIP 창 지원)
+    # 3. 멀티 캔버스 합성 PIP 실행기
     # ==========================================
     st.markdown("##### 🖥️ 화면 미리보기 및 주소창 없는 PIP 실행")
     bg_c1, bg_c2 = st.columns([1, 1])
@@ -475,8 +474,7 @@ else:
         el_id = f"media_{item['id']}"
         aud_id = f"audio_{item['id']}"
         if item["is_image"]:
-            # GIF 애니메이션이 멈추지 않도록 화면 영역 내 1px 크기로 렌더링 유지
-            media_elements_html += f'<img id="{el_id}" src="data:{item["mime"]};base64,{item["b64"]}" style="position:fixed; left:-9999px; top:0; width:auto; height:auto;" />\n'
+            media_elements_html += f'<img id="{el_id}" src="data:{item["mime"]};base64,{item["b64"]}" style="display:none;" />\n'
         else:
             media_elements_html += f'<video id="{el_id}" src="data:{item["mime"]};base64,{item["b64"]}" autoplay loop muted playsinline style="display:none;"></video>\n'
             if item["nutki"] and item["audio_b64"]:
@@ -743,7 +741,6 @@ else:
                     }}
                 }});
 
-                // 이미지, 움직이는 GIF, 영상 모두 주소창이 전혀 없는 네이티브 PIP 창으로 실행
                 const stream = stage.captureStream(30);
                 pipStream.srcObject = stream;
                 await pipStream.play();
