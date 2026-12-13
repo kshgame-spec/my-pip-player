@@ -404,7 +404,7 @@ else:
     st.markdown("##### 🖥️ 화면 미리보기 및 PIP 실행")
     bg_c1, bg_c2 = st.columns([1, 1])
     with bg_c1:
-        transparent_bg = st.checkbox("🏁 배경 투명하게 (검정 바탕 제거)", value=True)
+        transparent_bg = st.checkbox("🏁 배경 투명하게 (체크무늬 미리보기)", value=True)
     with bg_c2:
         bg_color = st.color_picker("배경 색상 선택", "#ffffff", disabled=transparent_bg)
 
@@ -454,7 +454,7 @@ else:
         <br>
         <div style="margin-top:12px; display:flex; justify-content:center; gap:10px; flex-wrap:wrap;">
             <button id="openMultiPipBtn" style="padding:12px 20px; font-size:15px; font-weight:bold; cursor:pointer; background:#ff4b4b; color:white; border:none; border-radius:8px;">
-                📌 최상단 PIP 창으로 띄우기 (여백 최소화 · 투명 대응)
+                📌 최상단 PIP 창으로 띄우기 (여백 최소화)
             </button>
             <button id="openSeparateWindowsBtn" style="padding:12px 20px; font-size:15px; font-weight:bold; cursor:pointer; background:#2b7de9; color:white; border:none; border-radius:8px;">
                 🪟 각각 별도 팝업 창으로 띄우기
@@ -579,7 +579,6 @@ else:
         }});
 
         function drawStage() {{
-            // 항목이 1개일 때는 원본 비율에 딱 맞춰 캔버스 해상도 자동 맞춤 (불필요한 여백 완전 제거)
             if (items.length === 1) {{
                 const single = items[0];
                 const el = document.getElementById('media_' + single.id);
@@ -687,46 +686,55 @@ else:
                     }}
                 }});
 
-                // 1순위: Document Picture-in-Picture (투명 캔버스 유지 -> 검정 바탕 방지 + 비율 맞춤 창 크기)
-                if ('documentPictureInPicture' in window) {{
-                    if (docPipWin && !docPipWin.closed) {{
-                        docPipWin.close();
+                let openedDocPip = false;
+                // 1순위: 최상위 window.top의 Document PiP 시도 (iframe 제약 우회)
+                try {{
+                    const topWin = window.top;
+                    if (topWin && 'documentPictureInPicture' in topWin) {{
+                        if (docPipWin && !docPipWin.closed) {{
+                            docPipWin.close();
+                        }}
+                        const aspect = stage.width / stage.height;
+                        const pipW = aspect >= 1 ? 340 : Math.max(180, Math.round(340 * aspect));
+                        const pipH = aspect >= 1 ? Math.max(140, Math.round(340 / aspect)) : 340;
+
+                        docPipWin = await topWin.documentPictureInPicture.requestWindow({{
+                            width: pipW,
+                            height: pipH
+                        }});
+
+                        docPipWin.document.body.style.margin = '0';
+                        docPipWin.document.body.style.padding = '0';
+                        docPipWin.document.body.style.overflow = 'hidden';
+                        docPipWin.document.body.style.display = 'flex';
+                        docPipWin.document.body.style.alignItems = 'center';
+                        docPipWin.document.body.style.justifyContent = 'center';
+                        docPipWin.document.body.style.background = isTransparentBg ? '#ffffff' : bgColor;
+
+                        stage.style.width = '100vw';
+                        stage.style.height = '100vh';
+                        stage.style.maxHeight = '100vh';
+                        stage.style.borderRadius = '0';
+                        stage.style.background = 'transparent';
+                        docPipWin.document.body.appendChild(stage);
+
+                        docPipWin.addEventListener('pagehide', () => {{
+                            stage.style.width = '100%';
+                            stage.style.height = 'auto';
+                            stage.style.maxHeight = '360px';
+                            stage.style.borderRadius = '8px';
+                            stageContainer.insertBefore(stage, pipStream);
+                            docPipWin = null;
+                        }});
+                        openedDocPip = true;
                     }}
-                    const aspect = stage.width / stage.height;
-                    const pipW = aspect >= 1 ? 340 : Math.max(180, Math.round(340 * aspect));
-                    const pipH = aspect >= 1 ? Math.max(140, Math.round(340 / aspect)) : 340;
+                }} catch (e) {{
+                    // Cross-origin iframe 보안으로 topWin 접근이 막힌 경우 조용히 표준 PiP로 폴백
+                    openedDocPip = false;
+                }}
 
-                    docPipWin = await window.documentPictureInPicture.requestWindow({{
-                        width: pipW,
-                        height: pipH
-                    }});
-
-                    docPipWin.document.body.style.margin = '0';
-                    docPipWin.document.body.style.padding = '0';
-                    docPipWin.document.body.style.overflow = 'hidden';
-                    docPipWin.document.body.style.display = 'flex';
-                    docPipWin.document.body.style.alignItems = 'center';
-                    docPipWin.document.body.style.justifyContent = 'center';
-                    docPipWin.document.body.style.background = isTransparentBg ? 'transparent' : bgColor;
-
-                    stage.style.width = '100vw';
-                    stage.style.height = '100vh';
-                    stage.style.maxHeight = '100vh';
-                    stage.style.borderRadius = '0';
-                    stage.style.background = 'transparent';
-                    docPipWin.document.body.appendChild(stage);
-
-                    // PIP 창이 닫히면 캔버스를 원래 미리보기 자리로 자동 복귀
-                    docPipWin.addEventListener('pagehide', () => {{
-                        stage.style.width = '100%';
-                        stage.style.height = 'auto';
-                        stage.style.maxHeight = '360px';
-                        stage.style.borderRadius = '8px';
-                        stageContainer.insertBefore(stage, pipStream);
-                        docPipWin = null;
-                    }});
-                }} else {{
-                    // 2순위: 일반 Video PIP 폴백
+                // 2순위: 표준 Video PiP (iframe 내부에서도 항상 100% 작동 + 단일 항목 비율 자동 맞춤)
+                if (!openedDocPip) {{
                     const stream = stage.captureStream(30);
                     pipStream.srcObject = stream;
                     await pipStream.play();
