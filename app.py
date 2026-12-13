@@ -9,16 +9,16 @@ import glob
 import json
 import uuid
 import requests
-from PIL import Image
+from PIL import Image, ImageSequence
 from rembg import remove, new_session
 
 st.set_page_config(page_title="멀티 PIP 캐릭터 뷰어", layout="centered")
-st.title("✨ 멀티 이미지 & 영상 PIP 플레이어")
+st.title("✨ 멀티 이미지 · GIF · 영상 PIP 플레이어")
 
 if "media_items" not in st.session_state:
     st.session_state["media_items"] = []
 
-IMAGE_EXTS = {"png", "jpg", "jpeg", "gif", "webp"}
+STATIC_IMAGE_EXTS = {"png", "jpg", "jpeg", "webp"}
 
 @st.cache_resource
 def get_rembg_session():
@@ -91,14 +91,14 @@ def download_youtube(url, out_prefix, cookie_path=None):
                 ydl.download([url])
             files = glob.glob(f"{out_prefix}.*")
             if files:
-                return files[0], False
+                return files[0]
         except Exception as e:
             last_error = e
             continue
 
     fallback_file = try_cobalt_fallback(url, out_prefix)
     if fallback_file:
-        return fallback_file, False
+        return fallback_file
 
     raise Exception(
         f"유튜브 봇 차단됨 ({last_error}).\n"
@@ -144,10 +144,47 @@ def process_ai_frame(frame_bgr, session):
     blended_rgb = (rgb_out * alpha).astype(np.uint8)
     return cv2.cvtColor(blended_rgb, cv2.COLOR_RGB2BGR)
 
+def convert_gif_to_webm(gif_path, out_webm, use_nutki, is_ai, ai_session, sensitivity, edge, feather, kernel):
+    """움직이는 GIF의 모든 프레임을 추출해 부드러운 반복 재생 WebM으로 변환"""
+    pil_gif = Image.open(gif_path)
+    durations = []
+    frames_bgr = []
+
+    for frame in ImageSequence.Iterator(pil_gif):
+        dur = frame.info.get("duration", 60)
+        durations.append(dur if dur > 0 else 60)
+        rgba = np.array(frame.convert("RGBA"))
+        # 투명 배경 GIF인 경우 검정 배경 합성 후 BGR 변환
+        rgb = rgba[:, :, :3].astype(np.float32)
+        alpha = rgba[:, :, 3:4].astype(np.float32) / 255.0
+        blended = (rgb * alpha).astype(np.uint8)
+        bgr = cv2.cvtColor(blended, cv2.COLOR_RGB2BGR)
+        frames_bgr.append(bgr)
+
+    if not frames_bgr:
+        return None
+
+    avg_dur_ms = sum(durations) / len(durations)
+    fps = max(5.0, min(60.0, 1000.0 / avg_dur_ms))
+    h, w, _ = frames_bgr[0].shape
+
+    out = cv2.VideoWriter(out_webm, cv2.VideoWriter_fourcc(*'VP80'), fps, (w, h))
+    for bgr in frames_bgr:
+        if use_nutki:
+            if is_ai:
+                proc = process_ai_frame(bgr, ai_session)
+            else:
+                proc = process_chroma_frame(bgr, sensitivity, edge, feather, kernel)
+        else:
+            proc = bgr
+        out.write(proc)
+    out.release()
+    return out_webm
+
 # ==========================================
-# 1. 미디어(이미지/영상) 목록에 추가하기
+# 1. 미디어(이미지/GIF/영상) 목록에 추가하기
 # ==========================================
-with st.expander("➕ 새 이미지 또는 영상 추가하기 (여러 개 등록 가능)", expanded=True):
+with st.expander("➕ 새 이미지 · GIF · 영상 추가하기 (여러 개 등록 가능)", expanded=True):
     source_type = st.radio(
         "불러오기 방식:",
         ["📁 내 기기 파일 여러 개/하나씩 올리기", "🔗 유튜브 링크로 추가하기"],
@@ -160,7 +197,7 @@ with st.expander("➕ 새 이미지 또는 영상 추가하기 (여러 개 등�
 
     if "파일" in source_type:
         uploaded_files = st.file_uploader(
-            "이미지 또는 영상 선택 (Ctrl/Shift로 여러 개 동시 선택 가능)",
+            "이미지, 움직이는 GIF 또는 영상 선택 (Ctrl/Shift로 여러 개 동시 선택 가능)",
             type=["mp4", "webm", "mov", "png", "jpg", "jpeg", "gif", "webp"],
             accept_multiple_files=True
         )
@@ -173,9 +210,9 @@ with st.expander("➕ 새 이미지 또는 영상 추가하기 (여러 개 등�
     nutki_mode = st.radio(
         "배경 제거(누끼) 방식 선택:",
         [
-            "없음 (원본 그대로 사용 · 투명 PNG 포함)",
+            "없음 (원본 그대로 사용 · 투명 PNG/움직이는 GIF 포함)",
             "🟢 초록 배경(크로마키) 누끼 (빠르고 정밀함)",
-            "🤖 일반 배경 자동 AI 누끼 (rembg · 이미지 및 짧은 영상용)"
+            "🤖 일반 배경 자동 AI 누끼 (rembg · 이미지/GIF/짧은 영상용)"
         ]
     )
     
@@ -189,7 +226,7 @@ with st.expander("➕ 새 이미지 또는 영상 추가하기 (여러 개 등�
         with c3:
             feather_amount = st.slider("경계 페더링", 0, 10, 3, 1)
     elif "AI 누끼" in nutki_mode:
-        st.caption("💡 일반 사진/일러스트는 1~2초 만에 처리되며, 동영상은 프레임당 연산이 필요해 5초 이내 짧은 영상 사용을 권장합니다.")
+        st.caption("💡 일반 사진/일러스트는 1~2초 만에 처리되며, GIF나 동영상은 프레임당 연산이 필요해 5초 이내 파일 사용을 권장합니다.")
 
     if st.button("📥 목록에 추가하기", type="primary"):
         targets = []
@@ -203,7 +240,7 @@ with st.expander("➕ 새 이미지 또는 영상 추가하기 (여러 개 등�
                     path = f"in_{uid}.{ext}"
                     with open(path, "wb") as f:
                         f.write(uf.read())
-                    targets.append((uf.name, path, ext in IMAGE_EXTS, ext))
+                    targets.append((uf.name, path, ext))
         else:
             if not youtube_url:
                 st.warning("유튜브 링크를 입력해주세요.")
@@ -216,9 +253,9 @@ with st.expander("➕ 새 이미지 또는 영상 추가하기 (여러 개 등�
                             cf.write(cookie_file.getvalue())
 
                     uid = str(uuid.uuid4())[:8]
-                    path, is_img = download_youtube(youtube_url, f"yt_{uid}", cookie_path=cookie_path)
+                    path = download_youtube(youtube_url, f"yt_{uid}", cookie_path=cookie_path)
                     ext = path.split(".")[-1].lower()
-                    targets.append((f"유튜브_{uid}", path, is_img, ext))
+                    targets.append((f"유튜브_{uid}", path, ext))
                 except Exception as e:
                     st.error(str(e))
 
@@ -232,21 +269,29 @@ with st.expander("➕ 새 이미지 또는 영상 추가하기 (여러 개 등�
                 kernel = np.ones((3, 3), np.uint8)
                 ai_session = get_rembg_session() if is_ai else None
 
-                for name, raw_path, is_img, ext in targets:
+                for name, raw_path, ext in targets:
                     uid = str(uuid.uuid4())[:8]
                     idx = len(st.session_state["media_items"])
                     default_x = min(75, 10 + (idx * 25) % 70)
                     default_y = min(75, 10 + (idx // 3) * 30)
 
+                    is_static_img = ext in STATIC_IMAGE_EXTS
+                    is_gif = (ext == "gif")
+
+                    # 1) 누끼 없이 원본 그대로 사용 (움직이는 GIF는 <img> 태그에서 프레임 자동 재생)
                     if not use_nutki:
                         with open(raw_path, "rb") as f:
                             b64 = base64.b64encode(f.read()).decode()
-                        mime_map = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp"}
-                        mime = mime_map.get(ext, "image/png") if is_img else ("video/webm" if ext == "webm" else "video/mp4")
+                        mime_map = {
+                            "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
+                            "gif": "image/gif", "webp": "image/webp"
+                        }
+                        is_img_tag = (is_static_img or is_gif)
+                        mime = mime_map.get(ext, "image/png") if is_img_tag else ("video/webm" if ext == "webm" else "video/mp4")
                         st.session_state["media_items"].append({
                             "id": uid,
                             "name": name,
-                            "is_image": is_img,
+                            "is_image": is_img_tag,
                             "nutki": False,
                             "mime": mime,
                             "b64": b64,
@@ -259,15 +304,12 @@ with st.expander("➕ 새 이미지 또는 영상 추가하기 (여러 개 등�
                             "volume": 80,
                             "muted": False
                         })
+                    # 2) 누끼 처리 적용
                     else:
                         tag_prefix = "[AI누끼]" if is_ai else "[초록누끼]"
-                        if is_img and ext != "gif":
+                        if is_static_img:
                             img = cv2.imread(raw_path)
-                            if is_ai:
-                                processed = process_ai_frame(img, ai_session)
-                            else:
-                                processed = process_chroma_frame(img, chroma_sensitivity, edge_clean, feather_amount, kernel)
-                            
+                            processed = process_ai_frame(img, ai_session) if is_ai else process_chroma_frame(img, chroma_sensitivity, edge_clean, feather_amount, kernel)
                             out_img = f"nutki_{uid}.png"
                             cv2.imwrite(out_img, processed)
                             with open(out_img, "rb") as f:
@@ -288,13 +330,35 @@ with st.expander("➕ 새 이미지 또는 영상 추가하기 (여러 개 등�
                                 "volume": 80,
                                 "muted": False
                             })
+                        elif is_gif:
+                            out_vid = f"nutki_{uid}.webm"
+                            convert_gif_to_webm(
+                                raw_path, out_vid, True, is_ai, ai_session,
+                                chroma_sensitivity, edge_clean, feather_amount, kernel
+                            )
+                            with open(out_vid, "rb") as f:
+                                b64 = base64.b64encode(f.read()).decode()
+                            st.session_state["media_items"].append({
+                                "id": uid,
+                                "name": f"{tag_prefix} {name}",
+                                "is_image": False,
+                                "nutki": True,
+                                "mime": "video/webm",
+                                "b64": b64,
+                                "audio_b64": "",
+                                "audio_mime": "",
+                                "x": default_x,
+                                "y": default_y,
+                                "size": 45,
+                                "zoom": 1.0,
+                                "volume": 0,
+                                "muted": True
+                            })
                         else:
                             out_vid = f"nutki_{uid}.webm"
-                            audio_b64, audio_mime = "", ""
-                            if not is_img:
-                                with open(raw_path, "rb") as rf:
-                                    audio_b64 = base64.b64encode(rf.read()).decode()
-                                    audio_mime = "video/webm" if ext == "webm" else "video/mp4"
+                            with open(raw_path, "rb") as rf:
+                                audio_b64 = base64.b64encode(rf.read()).decode()
+                                audio_mime = "video/webm" if ext == "webm" else "video/mp4"
 
                             cap = cv2.VideoCapture(raw_path)
                             fps = cap.get(cv2.CAP_PROP_FPS) or 15
@@ -306,10 +370,7 @@ with st.expander("➕ 새 이미지 또는 영상 추가하기 (여러 개 등�
                                 ret, frame = cap.read()
                                 if not ret:
                                     break
-                                if is_ai:
-                                    processed = process_ai_frame(frame, ai_session)
-                                else:
-                                    processed = process_chroma_frame(frame, chroma_sensitivity, edge_clean, feather_amount, kernel)
+                                processed = process_ai_frame(frame, ai_session) if is_ai else process_chroma_frame(frame, chroma_sensitivity, edge_clean, feather_amount, kernel)
                                 out.write(processed)
                             cap.release()
                             out.release()
@@ -335,12 +396,12 @@ with st.expander("➕ 새 이미지 또는 영상 추가하기 (여러 개 등�
             st.success(f"{len(targets)}개 항목이 추가되었습니다!")
 
 # ==========================================
-# 2. 등록된 이미지/영상 개별 위치·크기·레이어 순서·소리 설정
+# 2. 등록된 이미지/GIF/영상 개별 설정
 # ==========================================
 items = st.session_state["media_items"]
 
 if not items:
-    st.info("👆 위에서 이미지나 영상을 1개 이상 추가하면 멀티 PIP 화면이 나타납니다.")
+    st.info("👆 위에서 이미지, 움직이는 GIF 또는 영상을 1개 이상 추가하면 PIP 화면이 나타납니다.")
 else:
     st.markdown("---")
     top_c1, top_c2 = st.columns([2, 1])
@@ -353,7 +414,7 @@ else:
 
     st.markdown("##### 🎛️ 등록된 미디어 위치 · 크기 · 레이어 순서 조절")
     if len(items) == 1:
-        st.caption("💡 항목이 1개일 때는 여백 없이 이미지/영상 비율에 딱 맞게 PIP 창이 열립니다.")
+        st.caption("💡 항목이 1개일 때는 여백 없이 원본 비율에 딱 맞춘 **주소창 없는 PIP 창**으로 열립니다.")
     else:
         st.caption("💡 아래 슬라이더로 조절하거나, 맨 아래 미리보기 창에서 이미지를 **마우스로 직접 드래그**해서 옮길 수도 있습니다.")
     
@@ -373,21 +434,21 @@ else:
             with r2c1:
                 item["zoom"] = st.slider("내부 확대 (Zoom)", 1.0, 3.0, item["zoom"], 0.1, key=f"zm_{item['id']}")
             with r2c2:
-                if not item["is_image"]:
+                if not item["is_image"] and item.get("audio_b64") or (not item["is_image"] and not item["nutki"]):
                     item["volume"] = st.slider("볼륨 (%)", 0, 100, item["volume"], 5, key=f"vol_{item['id']}", disabled=global_mute)
                 else:
-                    item["muted"] = False
+                    item["muted"] = True
             with r2c3:
-                if i > 0 and st.button("⬇️ 뒤로", key=f"down_{item['id']}", help="다른 이미지 뒤로 보내기"):
+                if i > 0 and st.button("⬇️ 뒤로", key=f"down_{item['id']}"):
                     action = ("swap", i, i - 1)
             with r2c4:
-                if i < len(items) - 1 and st.button("⬆️ 앞으로", key=f"up_{item['id']}", help="다른 이미지 앞으로 가져오기"):
+                if i < len(items) - 1 and st.button("⬆️ 앞으로", key=f"up_{item['id']}"):
                     action = ("swap", i, i + 1)
             with r2c5:
                 if st.button("🗑️ 삭제", key=f"del_{item['id']}"):
                     action = ("delete", i, None)
 
-            if not item["is_image"]:
+            if not item["is_image"] and (item.get("audio_b64") or not item["nutki"]):
                 item["muted"] = st.checkbox("이 영상만 음소거", value=item["muted"], key=f"mt_{item['id']}", disabled=global_mute)
 
     if action is not None:
@@ -399,14 +460,14 @@ else:
         st.rerun()
 
     # ==========================================
-    # 3. 멀티 캔버스 합성 PIP & 멀티 팝업 실행기
+    # 3. 멀티 캔버스 합성 PIP 실행기 (이미지/GIF도 영상처럼 주소창 없는 PIP 창 지원)
     # ==========================================
-    st.markdown("##### 🖥️ 화면 미리보기 및 PIP 실행")
+    st.markdown("##### 🖥️ 화면 미리보기 및 주소창 없는 PIP 실행")
     bg_c1, bg_c2 = st.columns([1, 1])
     with bg_c1:
         transparent_bg = st.checkbox("🏁 배경 투명하게 (체크무늬 미리보기)", value=True)
     with bg_c2:
-        bg_color = st.color_picker("배경 색상 선택", "#ffffff", disabled=transparent_bg)
+        bg_color = st.color_picker("배경 색상 선택", "#111111", disabled=transparent_bg)
 
     js_items_meta = []
     media_elements_html = ""
@@ -414,7 +475,8 @@ else:
         el_id = f"media_{item['id']}"
         aud_id = f"audio_{item['id']}"
         if item["is_image"]:
-            media_elements_html += f'<img id="{el_id}" src="data:{item["mime"]};base64,{item["b64"]}" style="display:none;" />\n'
+            # GIF 애니메이션이 멈추지 않도록 화면 영역 내 1px 크기로 렌더링 유지
+            media_elements_html += f'<img id="{el_id}" src="data:{item["mime"]};base64,{item["b64"]}" style="position:fixed; left:-9999px; top:0; width:auto; height:auto;" />\n'
         else:
             media_elements_html += f'<video id="{el_id}" src="data:{item["mime"]};base64,{item["b64"]}" autoplay loop muted playsinline style="display:none;"></video>\n'
             if item["nutki"] and item["audio_b64"]:
@@ -446,18 +508,15 @@ else:
     multi_pip_html = f"""
     <div id="stageContainer" style="text-align:center; background:#222; padding:15px; border-radius:10px;">
         <div style="color:#ccc; font-size:13px; margin-bottom:8px;">
-            {"✨ 단일 항목 모드: 원본 이미지/영상 비율에 딱 맞춰 여백 없이 출력됩니다." if len(items) == 1 else "🖱️ 아래 화면에서 캐릭터/영상을 <b>마우스로 드래그</b>하면 실시간으로 위치가 바뀝니다!"}
+            {"✨ 단일 항목 모드: 이미지·GIF·영상 모두 여백과 주소창 없는 깔끔한 PIP 창으로 뜹니다." if len(items) == 1 else "🖱️ 아래 화면에서 캐릭터/GIF/영상을 <b>마우스로 드래그</b>하면 실시간으로 위치가 바뀝니다!"}
         </div>
         {media_elements_html}
         <canvas id="stageCanvas" width="800" height="500" style="width:100%; max-height:360px; object-fit:contain; border-radius:8px; {canvas_css_bg} cursor:grab;"></canvas>
         <video id="stagePipStream" autoplay muted playsinline style="display:none;"></video>
         <br>
         <div style="margin-top:12px; display:flex; justify-content:center; gap:10px; flex-wrap:wrap;">
-            <button id="openMultiPipBtn" style="padding:12px 20px; font-size:15px; font-weight:bold; cursor:pointer; background:#ff4b4b; color:white; border:none; border-radius:8px;">
-                📌 최상단 PIP 창으로 띄우기 (여백 최소화)
-            </button>
-            <button id="openSeparateWindowsBtn" style="padding:12px 20px; font-size:15px; font-weight:bold; cursor:pointer; background:#2b7de9; color:white; border:none; border-radius:8px;">
-                🪟 각각 별도 팝업 창으로 띄우기
+            <button id="openMultiPipBtn" style="padding:12px 22px; font-size:15px; font-weight:bold; cursor:pointer; background:#ff4b4b; color:white; border:none; border-radius:8px;">
+                📌 주소창 없는 최상단 PIP 띄우기 (이미지 · GIF · 영상 모두 지원)
             </button>
             <button id="closeMultiPipBtn" style="padding:12px 20px; font-size:15px; font-weight:bold; cursor:pointer; background:#555; color:white; border:none; border-radius:8px;">
                 ❌ 열려 있는 PIP 창 닫기
@@ -467,13 +526,11 @@ else:
 
     <script>
         const items = {meta_json};
-        const stageContainer = document.getElementById('stageContainer');
         const stage = document.getElementById('stageCanvas');
         const ctx = stage.getContext('2d');
         const pipStream = document.getElementById('stagePipStream');
         const isTransparentBg = {'true' if transparent_bg else 'false'};
         const bgColor = "{bg_color}";
-        let docPipWin = null;
 
         const offCanvas = document.createElement('canvas');
         const offCtx = offCanvas.getContext('2d', {{ willReadFrequently: true }});
@@ -686,95 +743,19 @@ else:
                     }}
                 }});
 
-                let openedDocPip = false;
-                // 1순위: 최상위 window.top의 Document PiP 시도 (iframe 제약 우회)
-                try {{
-                    const topWin = window.top;
-                    if (topWin && 'documentPictureInPicture' in topWin) {{
-                        if (docPipWin && !docPipWin.closed) {{
-                            docPipWin.close();
-                        }}
-                        const aspect = stage.width / stage.height;
-                        const pipW = aspect >= 1 ? 340 : Math.max(180, Math.round(340 * aspect));
-                        const pipH = aspect >= 1 ? Math.max(140, Math.round(340 / aspect)) : 340;
-
-                        docPipWin = await topWin.documentPictureInPicture.requestWindow({{
-                            width: pipW,
-                            height: pipH
-                        }});
-
-                        docPipWin.document.body.style.margin = '0';
-                        docPipWin.document.body.style.padding = '0';
-                        docPipWin.document.body.style.overflow = 'hidden';
-                        docPipWin.document.body.style.display = 'flex';
-                        docPipWin.document.body.style.alignItems = 'center';
-                        docPipWin.document.body.style.justifyContent = 'center';
-                        docPipWin.document.body.style.background = isTransparentBg ? '#ffffff' : bgColor;
-
-                        stage.style.width = '100vw';
-                        stage.style.height = '100vh';
-                        stage.style.maxHeight = '100vh';
-                        stage.style.borderRadius = '0';
-                        stage.style.background = 'transparent';
-                        docPipWin.document.body.appendChild(stage);
-
-                        docPipWin.addEventListener('pagehide', () => {{
-                            stage.style.width = '100%';
-                            stage.style.height = 'auto';
-                            stage.style.maxHeight = '360px';
-                            stage.style.borderRadius = '8px';
-                            stageContainer.insertBefore(stage, pipStream);
-                            docPipWin = null;
-                        }});
-                        openedDocPip = true;
-                    }}
-                }} catch (e) {{
-                    // Cross-origin iframe 보안으로 topWin 접근이 막힌 경우 조용히 표준 PiP로 폴백
-                    openedDocPip = false;
-                }}
-
-                // 2순위: 표준 Video PiP (iframe 내부에서도 항상 100% 작동 + 단일 항목 비율 자동 맞춤)
-                if (!openedDocPip) {{
-                    const stream = stage.captureStream(30);
-                    pipStream.srcObject = stream;
-                    await pipStream.play();
-                    await pipStream.requestPictureInPicture();
-                }}
+                // 이미지, 움직이는 GIF, 영상 모두 주소창이 전혀 없는 네이티브 PIP 창으로 실행
+                const stream = stage.captureStream(30);
+                pipStream.srcObject = stream;
+                await pipStream.play();
+                await pipStream.requestPictureInPicture();
             }} catch (err) {{
                 alert("PIP 실행 오류: " + err.message);
             }}
         }});
 
-        document.getElementById('openSeparateWindowsBtn').addEventListener('click', () => {{
-            items.forEach((item, idx) => {{
-                const el = document.getElementById('media_' + item.id);
-                if (!el) return;
-                const left = 50 + (idx * 60);
-                const top = 50 + (idx * 60);
-                const win = window.open("", "pip_item_" + item.id, `width=320,height=320,left=${{left}},top=${{top}},menubar=no,toolbar=no,location=no,status=no,resizable=yes`);
-                if (!win) {{
-                    alert("브라우저 주소창 오른쪽에서 '팝업 차단 해제(항상 허용)'를 눌러주세요!");
-                    return;
-                }}
-                win.document.write(`
-                    <html><head><title>${{item.name}}</title></head>
-                    <body style="margin:0;background:transparent;display:flex;align-items:center;justify-content:center;overflow:hidden;">
-                    ${{item.is_image 
-                        ? `<img src="${{el.src}}" style="max-width:100vw;max-height:100vh;object-fit:contain;" />`
-                        : `<video src="${{el.src}}" autoplay loop ${{item.muted ? 'muted' : ''}} playsinline style="max-width:100vw;max-height:100vh;object-fit:contain;"></video>`
-                    }}
-                    </body></html>
-                `);
-                win.document.close();
-            }});
-        }});
-
         document.getElementById('closeMultiPipBtn').addEventListener('click', async () => {{
             try {{
-                if (docPipWin && !docPipWin.closed) {{
-                    docPipWin.close();
-                    docPipWin = null;
-                }} else if (document.pictureInPictureElement) {{
+                if (document.pictureInPictureElement) {{
                     await document.exitPictureInPicture();
                 }} else {{
                     alert("현재 열려 있는 PIP 창이 없습니다.");
@@ -785,4 +766,4 @@ else:
         }});
     </script>
     """
-    components.html(multi_pip_html, height=510)
+    components.html(multi_pip_html, height=500)
