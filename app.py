@@ -352,18 +352,22 @@ else:
             st.rerun()
 
     st.markdown("##### 🎛️ 등록된 미디어 위치 · 크기 · 레이어 순서 조절")
-    st.caption("💡 아래 슬라이더로 조절하거나, 맨 아래 미리보기 창에서 이미지를 **마우스로 직접 드래그**해서 옮길 수도 있습니다.")
+    if len(items) == 1:
+        st.caption("💡 항목이 1개일 때는 여백 없이 이미지/영상 비율에 딱 맞게 PIP 창이 열립니다.")
+    else:
+        st.caption("💡 아래 슬라이더로 조절하거나, 맨 아래 미리보기 창에서 이미지를 **마우스로 직접 드래그**해서 옮길 수도 있습니다.")
     
     action = None
     for i, item in enumerate(items):
         with st.expander(f"레이어 #{i+1} · {item['name']}", expanded=(len(items) <= 3)):
-            r1c1, r1c2, r1c3 = st.columns(3)
-            with r1c1:
-                item["x"] = st.slider("가로 위치 (%)", -20, 95, item["x"], 1, key=f"x_{item['id']}")
-            with r1c2:
-                item["y"] = st.slider("세로 위치 (%)", -20, 95, item["y"], 1, key=f"y_{item['id']}")
-            with r1c3:
-                item["size"] = st.slider("화면 크기 (%)", 10, 100, item["size"], 2, key=f"sz_{item['id']}")
+            if len(items) > 1:
+                r1c1, r1c2, r1c3 = st.columns(3)
+                with r1c1:
+                    item["x"] = st.slider("가로 위치 (%)", -20, 95, item["x"], 1, key=f"x_{item['id']}")
+                with r1c2:
+                    item["y"] = st.slider("세로 위치 (%)", -20, 95, item["y"], 1, key=f"y_{item['id']}")
+                with r1c3:
+                    item["size"] = st.slider("화면 크기 (%)", 10, 100, item["size"], 2, key=f"sz_{item['id']}")
 
             r2c1, r2c2, r2c3, r2c4, r2c5 = st.columns([2, 2, 1, 1, 1])
             with r2c1:
@@ -397,12 +401,12 @@ else:
     # ==========================================
     # 3. 멀티 캔버스 합성 PIP & 멀티 팝업 실행기
     # ==========================================
-    st.markdown("##### 🖥️ 멀티 화면 미리보기 및 PIP 실행")
+    st.markdown("##### 🖥️ 화면 미리보기 및 PIP 실행")
     bg_c1, bg_c2 = st.columns([1, 1])
     with bg_c1:
-        transparent_bg = st.checkbox("🏁 합성 배경 투명하게 (체크무늬 미리보기)", value=True)
+        transparent_bg = st.checkbox("🏁 배경 투명하게 (검정 바탕 제거)", value=True)
     with bg_c2:
-        bg_color = st.color_picker("합성 배경 색상 선택", "#111111", disabled=transparent_bg)
+        bg_color = st.color_picker("배경 색상 선택", "#ffffff", disabled=transparent_bg)
 
     js_items_meta = []
     media_elements_html = ""
@@ -440,9 +444,9 @@ else:
     )
 
     multi_pip_html = f"""
-    <div style="text-align:center; background:#222; padding:15px; border-radius:10px;">
+    <div id="stageContainer" style="text-align:center; background:#222; padding:15px; border-radius:10px;">
         <div style="color:#ccc; font-size:13px; margin-bottom:8px;">
-            🖱️ 아래 화면에서 캐릭터/영상을 <b>마우스로 드래그</b>하면 실시간으로 위치가 바뀝니다!
+            {"✨ 단일 항목 모드: 원본 이미지/영상 비율에 딱 맞춰 여백 없이 출력됩니다." if len(items) == 1 else "🖱️ 아래 화면에서 캐릭터/영상을 <b>마우스로 드래그</b>하면 실시간으로 위치가 바뀝니다!"}
         </div>
         {media_elements_html}
         <canvas id="stageCanvas" width="800" height="500" style="width:100%; max-height:360px; object-fit:contain; border-radius:8px; {canvas_css_bg} cursor:grab;"></canvas>
@@ -450,27 +454,26 @@ else:
         <br>
         <div style="margin-top:12px; display:flex; justify-content:center; gap:10px; flex-wrap:wrap;">
             <button id="openMultiPipBtn" style="padding:12px 20px; font-size:15px; font-weight:bold; cursor:pointer; background:#ff4b4b; color:white; border:none; border-radius:8px;">
-                📌 한 PIP 창에 모두 합쳐서 띄우기 (Always on Top)
+                📌 최상단 PIP 창으로 띄우기 (여백 최소화 · 투명 대응)
             </button>
             <button id="openSeparateWindowsBtn" style="padding:12px 20px; font-size:15px; font-weight:bold; cursor:pointer; background:#2b7de9; color:white; border:none; border-radius:8px;">
-                🪟 각각 별도 팝업 창으로 여러 개 띄우기
+                🪟 각각 별도 팝업 창으로 띄우기
             </button>
             <button id="closeMultiPipBtn" style="padding:12px 20px; font-size:15px; font-weight:bold; cursor:pointer; background:#555; color:white; border:none; border-radius:8px;">
                 ❌ 열려 있는 PIP 창 닫기
             </button>
         </div>
-        <div style="color:#aaa; font-size:12px; margin-top:8px;">
-            💡 별도 팝업 창을 항상 위에 고정하려면 팝업 창 상단 테두리 우클릭 → <b>'항상 위에 표시'</b>를 누르세요.
-        </div>
     </div>
 
     <script>
         const items = {meta_json};
+        const stageContainer = document.getElementById('stageContainer');
         const stage = document.getElementById('stageCanvas');
         const ctx = stage.getContext('2d');
         const pipStream = document.getElementById('stagePipStream');
         const isTransparentBg = {'true' if transparent_bg else 'false'};
         const bgColor = "{bg_color}";
+        let docPipWin = null;
 
         const offCanvas = document.createElement('canvas');
         const offCtx = offCanvas.getContext('2d', {{ willReadFrequently: true }});
@@ -492,6 +495,9 @@ else:
         }}
 
         function getItemBounds(item) {{
+            if (items.length === 1) {{
+                return {{ dx: 0, dy: 0, drawW: stage.width, drawH: stage.height }};
+            }}
             const el = document.getElementById('media_' + item.id);
             if (!el) return null;
             const natW = item.is_image ? (el.naturalWidth || 300) : (el.videoWidth || 300);
@@ -504,6 +510,7 @@ else:
         }}
 
         function onPointerDown(e) {{
+            if (items.length <= 1) return;
             const pos = getCanvasCoords(e);
             for (let i = items.length - 1; i >= 0; i--) {{
                 const b = getItemBounds(items[i]);
@@ -529,7 +536,7 @@ else:
 
         function onPointerUp() {{
             draggingItem = null;
-            stage.style.cursor = 'grab';
+            stage.style.cursor = items.length > 1 ? 'grab' : 'default';
         }}
 
         stage.addEventListener('mousedown', onPointerDown);
@@ -572,6 +579,26 @@ else:
         }});
 
         function drawStage() {{
+            // 항목이 1개일 때는 원본 비율에 딱 맞춰 캔버스 해상도 자동 맞춤 (불필요한 여백 완전 제거)
+            if (items.length === 1) {{
+                const single = items[0];
+                const el = document.getElementById('media_' + single.id);
+                const ready = single.is_image ? (el && el.complete && el.naturalWidth > 0) : (el && el.readyState >= 2 && el.videoWidth > 0);
+                if (ready) {{
+                    const natW = single.is_image ? el.naturalWidth : el.videoWidth;
+                    const natH = single.is_image ? el.naturalHeight : el.videoHeight;
+                    if (stage.width !== natW || stage.height !== natH) {{
+                        stage.width = natW;
+                        stage.height = natH;
+                    }}
+                }}
+            }} else {{
+                if (stage.width !== 800 || stage.height !== 500) {{
+                    stage.width = 800;
+                    stage.height = 500;
+                }}
+            }}
+
             if (isTransparentBg) {{
                 ctx.clearRect(0, 0, stage.width, stage.height);
             }} else {{
@@ -594,10 +621,18 @@ else:
                 const sx = (natW - sw) / 2;
                 const sy = (natH - sh) / 2;
 
-                const drawW = stage.width * (item.size / 100.0);
-                const drawH = drawW * (natH / natW);
-                const dx = stage.width * (item.x / 100.0);
-                const dy = stage.height * (item.y / 100.0);
+                let drawW, drawH, dx, dy;
+                if (items.length === 1) {{
+                    drawW = stage.width;
+                    drawH = stage.height;
+                    dx = 0;
+                    dy = 0;
+                }} else {{
+                    drawW = stage.width * (item.size / 100.0);
+                    drawH = drawW * (natH / natW);
+                    dx = stage.width * (item.x / 100.0);
+                    dy = stage.height * (item.y / 100.0);
+                }}
 
                 if (item.nutki) {{
                     offCanvas.width = Math.max(1, Math.round(drawW));
@@ -621,7 +656,7 @@ else:
                     ctx.drawImage(el, sx, sy, sw, sh, dx, dy, drawW, drawH);
                 }}
 
-                if (draggingItem === item) {{
+                if (draggingItem === item && items.length > 1) {{
                     ctx.strokeStyle = '#ff4b4b';
                     ctx.lineWidth = 3;
                     ctx.strokeRect(dx, dy, drawW, drawH);
@@ -651,10 +686,52 @@ else:
                         }}
                     }}
                 }});
-                const stream = stage.captureStream(30);
-                pipStream.srcObject = stream;
-                await pipStream.play();
-                await pipStream.requestPictureInPicture();
+
+                // 1순위: Document Picture-in-Picture (투명 캔버스 유지 -> 검정 바탕 방지 + 비율 맞춤 창 크기)
+                if ('documentPictureInPicture' in window) {{
+                    if (docPipWin && !docPipWin.closed) {{
+                        docPipWin.close();
+                    }}
+                    const aspect = stage.width / stage.height;
+                    const pipW = aspect >= 1 ? 340 : Math.max(180, Math.round(340 * aspect));
+                    const pipH = aspect >= 1 ? Math.max(140, Math.round(340 / aspect)) : 340;
+
+                    docPipWin = await window.documentPictureInPicture.requestWindow({{
+                        width: pipW,
+                        height: pipH
+                    }});
+
+                    docPipWin.document.body.style.margin = '0';
+                    docPipWin.document.body.style.padding = '0';
+                    docPipWin.document.body.style.overflow = 'hidden';
+                    docPipWin.document.body.style.display = 'flex';
+                    docPipWin.document.body.style.alignItems = 'center';
+                    docPipWin.document.body.style.justifyContent = 'center';
+                    docPipWin.document.body.style.background = isTransparentBg ? 'transparent' : bgColor;
+
+                    stage.style.width = '100vw';
+                    stage.style.height = '100vh';
+                    stage.style.maxHeight = '100vh';
+                    stage.style.borderRadius = '0';
+                    stage.style.background = 'transparent';
+                    docPipWin.document.body.appendChild(stage);
+
+                    // PIP 창이 닫히면 캔버스를 원래 미리보기 자리로 자동 복귀
+                    docPipWin.addEventListener('pagehide', () => {{
+                        stage.style.width = '100%';
+                        stage.style.height = 'auto';
+                        stage.style.maxHeight = '360px';
+                        stage.style.borderRadius = '8px';
+                        stageContainer.insertBefore(stage, pipStream);
+                        docPipWin = null;
+                    }});
+                }} else {{
+                    // 2순위: 일반 Video PIP 폴백
+                    const stream = stage.captureStream(30);
+                    pipStream.srcObject = stream;
+                    await pipStream.play();
+                    await pipStream.requestPictureInPicture();
+                }}
             }} catch (err) {{
                 alert("PIP 실행 오류: " + err.message);
             }}
@@ -686,7 +763,10 @@ else:
 
         document.getElementById('closeMultiPipBtn').addEventListener('click', async () => {{
             try {{
-                if (document.pictureInPictureElement) {{
+                if (docPipWin && !docPipWin.closed) {{
+                    docPipWin.close();
+                    docPipWin = null;
+                }} else if (document.pictureInPictureElement) {{
                     await document.exitPictureInPicture();
                 }} else {{
                     alert("현재 열려 있는 PIP 창이 없습니다.");
