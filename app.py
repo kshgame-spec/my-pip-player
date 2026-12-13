@@ -25,7 +25,6 @@ def get_rembg_session():
     return new_session("u2netp")
 
 def try_cobalt_fallback(url, out_prefix):
-    """yt-dlp가 봇 차단에 걸렸을 때 공개 cobalt API 인스턴스를 통해 우회 다운로드 시도"""
     cobalt_endpoints = [
         "https://api.cobalt.tools/",
         "https://cobalt-api.kwiatekmiki.com/",
@@ -62,7 +61,6 @@ def download_youtube(url, out_prefix, cookie_path=None):
         if os.path.exists(f):
             os.remove(f)
 
-    # 1순위: 쿠키가 제공된 경우 또는 다중 클라이언트로 yt-dlp 시도
     client_orders = [
         ['tv', 'mweb'],
         ['android', 'ios'],
@@ -98,7 +96,6 @@ def download_youtube(url, out_prefix, cookie_path=None):
             last_error = e
             continue
 
-    # 2순위: 봇 차단 시 외부 중계(cobalt) 우회 시도
     fallback_file = try_cobalt_fallback(url, out_prefix)
     if fallback_file:
         return fallback_file, False
@@ -338,7 +335,7 @@ with st.expander("➕ 새 이미지 또는 영상 추가하기 (여러 개 등�
             st.success(f"{len(targets)}개 항목이 추가되었습니다!")
 
 # ==========================================
-# 2. 등록된 이미지/영상 개별 위치·크기·소리 설정
+# 2. 등록된 이미지/영상 개별 위치·크기·레이어 순서·소리 설정
 # ==========================================
 items = st.session_state["media_items"]
 
@@ -354,40 +351,58 @@ else:
             st.session_state["media_items"] = []
             st.rerun()
 
-    st.markdown("##### 🎛️ 등록된 미디어 개별 배치 및 사운드 조절")
-    to_delete = None
+    st.markdown("##### 🎛️ 등록된 미디어 위치 · 크기 · 레이어 순서 조절")
+    st.caption("💡 아래 슬라이더로 조절하거나, 맨 아래 미리보기 창에서 이미지를 **마우스로 직접 드래그**해서 옮길 수도 있습니다.")
+    
+    action = None
     for i, item in enumerate(items):
-        with st.expander(f"#{i+1} {item['name']}", expanded=(len(items) <= 3)):
-            r1c1, r1c2, r1c3, r1c4 = st.columns([2, 2, 2, 1])
+        with st.expander(f"레이어 #{i+1} · {item['name']}", expanded=(len(items) <= 3)):
+            r1c1, r1c2, r1c3 = st.columns(3)
             with r1c1:
-                item["x"] = st.slider("가로 위치 (%)", 0, 90, item["x"], 2, key=f"x_{item['id']}")
+                item["x"] = st.slider("가로 위치 (%)", -20, 95, item["x"], 1, key=f"x_{item['id']}")
             with r1c2:
-                item["y"] = st.slider("세로 위치 (%)", 0, 90, item["y"], 2, key=f"y_{item['id']}")
+                item["y"] = st.slider("세로 위치 (%)", -20, 95, item["y"], 1, key=f"y_{item['id']}")
             with r1c3:
-                item["size"] = st.slider("화면 크기 (%)", 15, 100, item["size"], 5, key=f"sz_{item['id']}")
-            with r1c4:
-                if st.button("삭제", key=f"del_{item['id']}"):
-                    to_delete = i
+                item["size"] = st.slider("화면 크기 (%)", 10, 100, item["size"], 2, key=f"sz_{item['id']}")
 
-            r2c1, r2c2, r2c3 = st.columns([2, 2, 1])
+            r2c1, r2c2, r2c3, r2c4, r2c5 = st.columns([2, 2, 1, 1, 1])
             with r2c1:
                 item["zoom"] = st.slider("내부 확대 (Zoom)", 1.0, 3.0, item["zoom"], 0.1, key=f"zm_{item['id']}")
             with r2c2:
                 if not item["is_image"]:
-                    item["volume"] = st.slider("개별 볼륨 (%)", 0, 100, item["volume"], 5, key=f"vol_{item['id']}", disabled=global_mute)
+                    item["volume"] = st.slider("볼륨 (%)", 0, 100, item["volume"], 5, key=f"vol_{item['id']}", disabled=global_mute)
+                else:
+                    item["muted"] = False
             with r2c3:
-                if not item["is_image"]:
-                    item["muted"] = st.checkbox("음소거", value=item["muted"], key=f"mt_{item['id']}", disabled=global_mute)
+                if i > 0 and st.button("⬇️ 뒤로", key=f"down_{item['id']}", help="다른 이미지 뒤로 보내기"):
+                    action = ("swap", i, i - 1)
+            with r2c4:
+                if i < len(items) - 1 and st.button("⬆️ 앞으로", key=f"up_{item['id']}", help="다른 이미지 앞으로 가져오기"):
+                    action = ("swap", i, i + 1)
+            with r2c5:
+                if st.button("🗑️ 삭제", key=f"del_{item['id']}"):
+                    action = ("delete", i, None)
 
-    if to_delete is not None:
-        st.session_state["media_items"].pop(to_delete)
+            if not item["is_image"]:
+                item["muted"] = st.checkbox("이 영상만 음소거", value=item["muted"], key=f"mt_{item['id']}", disabled=global_mute)
+
+    if action is not None:
+        kind, idx1, idx2 = action
+        if kind == "delete":
+            st.session_state["media_items"].pop(idx1)
+        elif kind == "swap":
+            items[idx1], items[idx2] = items[idx2], items[idx1]
         st.rerun()
 
     # ==========================================
     # 3. 멀티 캔버스 합성 PIP & 멀티 팝업 실행기
     # ==========================================
     st.markdown("##### 🖥️ 멀티 화면 미리보기 및 PIP 실행")
-    bg_color = st.color_picker("합성 배경 색상 선택", "#111111")
+    bg_c1, bg_c2 = st.columns([1, 1])
+    with bg_c1:
+        transparent_bg = st.checkbox("🏁 합성 배경 투명하게 (체크무늬 미리보기)", value=True)
+    with bg_c2:
+        bg_color = st.color_picker("합성 배경 색상 선택", "#111111", disabled=transparent_bg)
 
     js_items_meta = []
     media_elements_html = ""
@@ -418,16 +433,24 @@ else:
         })
 
     meta_json = json.dumps(js_items_meta)
+    canvas_css_bg = (
+        "background-color: #2a2a2a; background-image: linear-gradient(45deg, #3a3a3a 25%, transparent 25%), linear-gradient(-45deg, #3a3a3a 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #3a3a3a 75%), linear-gradient(-45deg, transparent 75%, #3a3a3a 75%); background-size: 20px 20px; background-position: 0 0, 0 10px, 10px -10px, -10px 0px;"
+        if transparent_bg else
+        f"background: {bg_color};"
+    )
 
     multi_pip_html = f"""
     <div style="text-align:center; background:#222; padding:15px; border-radius:10px;">
+        <div style="color:#ccc; font-size:13px; margin-bottom:8px;">
+            🖱️ 아래 화면에서 캐릭터/영상을 <b>마우스로 드래그</b>하면 실시간으로 위치가 바뀝니다!
+        </div>
         {media_elements_html}
-        <canvas id="stageCanvas" width="800" height="500" style="width:100%; max-height:360px; object-fit:contain; border-radius:8px; background:{bg_color};"></canvas>
+        <canvas id="stageCanvas" width="800" height="500" style="width:100%; max-height:360px; object-fit:contain; border-radius:8px; {canvas_css_bg} cursor:grab;"></canvas>
         <video id="stagePipStream" autoplay muted playsinline style="display:none;"></video>
         <br>
         <div style="margin-top:12px; display:flex; justify-content:center; gap:10px; flex-wrap:wrap;">
             <button id="openMultiPipBtn" style="padding:12px 20px; font-size:15px; font-weight:bold; cursor:pointer; background:#ff4b4b; color:white; border:none; border-radius:8px;">
-                📌 한 PIP 창에 모두 합쳐서 띄우기
+                📌 한 PIP 창에 모두 합쳐서 띄우기 (Always on Top)
             </button>
             <button id="openSeparateWindowsBtn" style="padding:12px 20px; font-size:15px; font-weight:bold; cursor:pointer; background:#2b7de9; color:white; border:none; border-radius:8px;">
                 🪟 각각 별도 팝업 창으로 여러 개 띄우기
@@ -436,6 +459,9 @@ else:
                 ❌ 열려 있는 PIP 창 닫기
             </button>
         </div>
+        <div style="color:#aaa; font-size:12px; margin-top:8px;">
+            💡 별도 팝업 창을 항상 위에 고정하려면 팝업 창 상단 테두리 우클릭 → <b>'항상 위에 표시'</b>를 누르세요.
+        </div>
     </div>
 
     <script>
@@ -443,10 +469,75 @@ else:
         const stage = document.getElementById('stageCanvas');
         const ctx = stage.getContext('2d');
         const pipStream = document.getElementById('stagePipStream');
+        const isTransparentBg = {'true' if transparent_bg else 'false'};
         const bgColor = "{bg_color}";
 
         const offCanvas = document.createElement('canvas');
         const offCtx = offCanvas.getContext('2d', {{ willReadFrequently: true }});
+
+        let draggingItem = null;
+        let dragOffsetX = 0;
+        let dragOffsetY = 0;
+
+        function getCanvasCoords(e) {{
+            const rect = stage.getBoundingClientRect();
+            const scaleX = stage.width / rect.width;
+            const scaleY = stage.height / rect.height;
+            const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+            const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+            return {{
+                x: (clientX - rect.left) * scaleX,
+                y: (clientY - rect.top) * scaleY
+            }};
+        }}
+
+        function getItemBounds(item) {{
+            const el = document.getElementById('media_' + item.id);
+            if (!el) return null;
+            const natW = item.is_image ? (el.naturalWidth || 300) : (el.videoWidth || 300);
+            const natH = item.is_image ? (el.naturalHeight || 300) : (el.videoHeight || 300);
+            const drawW = stage.width * (item.size / 100.0);
+            const drawH = drawW * (natH / natW);
+            const dx = stage.width * (item.x / 100.0);
+            const dy = stage.height * (item.y / 100.0);
+            return {{ dx, dy, drawW, drawH }};
+        }}
+
+        function onPointerDown(e) {{
+            const pos = getCanvasCoords(e);
+            for (let i = items.length - 1; i >= 0; i--) {{
+                const b = getItemBounds(items[i]);
+                if (b && pos.x >= b.dx && pos.x <= b.dx + b.drawW && pos.y >= b.dy && pos.y <= b.dy + b.drawH) {{
+                    draggingItem = items[i];
+                    dragOffsetX = pos.x - b.dx;
+                    dragOffsetY = pos.y - b.dy;
+                    stage.style.cursor = 'grabbing';
+                    break;
+                }}
+            }}
+        }}
+
+        function onPointerMove(e) {{
+            if (!draggingItem) return;
+            e.preventDefault();
+            const pos = getCanvasCoords(e);
+            const newDx = pos.x - dragOffsetX;
+            const newDy = pos.y - dragOffsetY;
+            draggingItem.x = Math.max(-20, Math.min(95, (newDx / stage.width) * 100));
+            draggingItem.y = Math.max(-20, Math.min(95, (newDy / stage.height) * 100));
+        }}
+
+        function onPointerUp() {{
+            draggingItem = null;
+            stage.style.cursor = 'grab';
+        }}
+
+        stage.addEventListener('mousedown', onPointerDown);
+        window.addEventListener('mousemove', onPointerMove);
+        window.addEventListener('mouseup', onPointerUp);
+        stage.addEventListener('touchstart', onPointerDown, {{ passive: false }});
+        window.addEventListener('touchmove', onPointerMove, {{ passive: false }});
+        window.addEventListener('touchend', onPointerUp);
 
         items.forEach(item => {{
             if (!item.is_image) {{
@@ -481,8 +572,12 @@ else:
         }});
 
         function drawStage() {{
-            ctx.fillStyle = bgColor;
-            ctx.fillRect(0, 0, stage.width, stage.height);
+            if (isTransparentBg) {{
+                ctx.clearRect(0, 0, stage.width, stage.height);
+            }} else {{
+                ctx.fillStyle = bgColor;
+                ctx.fillRect(0, 0, stage.width, stage.height);
+            }}
 
             items.forEach(item => {{
                 const el = document.getElementById('media_' + item.id);
@@ -524,6 +619,12 @@ else:
                     ctx.drawImage(offCanvas, dx, dy);
                 }} else {{
                     ctx.drawImage(el, sx, sy, sw, sh, dx, dy, drawW, drawH);
+                }}
+
+                if (draggingItem === item) {{
+                    ctx.strokeStyle = '#ff4b4b';
+                    ctx.lineWidth = 3;
+                    ctx.strokeRect(dx, dy, drawW, drawH);
                 }}
             }});
 
@@ -571,7 +672,8 @@ else:
                     return;
                 }}
                 win.document.write(`
-                    <html><body style="margin:0;background:#111;display:flex;align-items:center;justify-content:center;overflow:hidden;">
+                    <html><head><title>${{item.name}}</title></head>
+                    <body style="margin:0;background:transparent;display:flex;align-items:center;justify-content:center;overflow:hidden;">
                     ${{item.is_image 
                         ? `<img src="${{el.src}}" style="max-width:100vw;max-height:100vh;object-fit:contain;" />`
                         : `<video src="${{el.src}}" autoplay loop ${{item.muted ? 'muted' : ''}} playsinline style="max-width:100vw;max-height:100vh;object-fit:contain;"></video>`
@@ -595,4 +697,4 @@ else:
         }});
     </script>
     """
-    components.html(multi_pip_html, height=480)
+    components.html(multi_pip_html, height=510)
